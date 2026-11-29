@@ -180,7 +180,16 @@ struct AirliveBridgeApp: App {
             // no separate window and no key of its own (operator, 2026-10-16).  Deliberately not
             // a toolbar button: macOS 26 wraps toolbar items in liquid-glass chrome we can't
             // disable, and the app must look identical across OS versions.
+            // The three General switches sit here too as checkmark items, so the operator can turn
+            // the keys off or change their mode in one click without opening Settings (operator,
+            // 2026-11-29). Same `ShortcutCenter` values as the Settings page - one source.
             CommandMenu("Shortcuts") {
+                Toggle("Enable Shortcuts", isOn: $shortcuts.enabled)
+                Toggle("Show Key Hints on Buttons", isOn: $shortcuts.showHints)
+                    .disabled(!shortcuts.enabled)
+                Toggle("Work in Other Apps", isOn: $shortcuts.global)
+                    .disabled(!shortcuts.enabled)
+                Divider()
                 Button("Customize Shortcuts…") { SettingsPresenter.shared.open(at: .shortcuts) }
             }
         }
