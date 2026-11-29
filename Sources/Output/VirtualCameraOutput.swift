@@ -96,6 +96,9 @@ private let vcamOutLog = Logger(subsystem: "studio.airlive.vcam", category: "bri
 // two ends of this hop cannot drift apart.
 
 final class VirtualCameraOutput: NSObject, VideoOutput {
+    private let latencyMeter = OutputLatencyMeter(name: "Virtual Camera", ceilingNs: VirtualCameraOutput.waitCeilingNs,
+                                                  burstNs: VirtualCameraOutput.burstWaitNs)
+    var addedLatencyMs: Int? { Self.addedLatencyMs }
 
     let id: UUID
     var label: String
@@ -228,14 +231,27 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
     // Which camera stutters depended only on where its phase happened to be (field, 2026-10-25:
     // Bridge's own window perfect, OBS stuttering on one camera, then the other).
     //
-    // So arrivals go into a small first-in-first-out queue, and a strict timer on the host clock
-    // takes ONE frame out per tick, stamped with the tick's own time. The queue is the hysteresis
-    // every frame synchroniser needs: once a frame waits a tick, jitter around the tick no longer
-    // decides anything. The phone's drift comes out as one repeated frame (a tick with nothing new
-    // - the queue then holds one frame more, so the same jitter cannot do it again) or one dropped
-    // frame (a surplus that PERSISTS, see `surplusPersistence` - one early frame is jitter, not
-    // drift) every several minutes, instead of bursts. The cost is about one frame of extra delay
-    // on THIS output only; the Bridge's own window and every other output keep their timing.
+    // So arrivals wait in a small queue, and a strict timer on the host clock hands ONE frame out
+    // per tick, stamped with the tick's own time. Which frame goes is decided by HOW LONG it has
+    // waited (tick time minus its arrival), not by its place in the queue (operator, 2026-11-28):
+    //   - a frame is due once it has waited `waitFloorNs`;
+    //   - an older frame is skipped only when a newer one is due AND it has waited past
+    //     `waitCeilingNs` (a whole tick on top) for `surplusPersistence` ticks in a row - drift,
+    //     not one early arrival (the 1.5.3 debounce, kept: without it a few ms of jitter at the
+    //     ceiling dropped a frame and could cost a repeat right after, swift review 2026-11-28) -
+    //     or by more than a whole tick at once (a real burst), or within a second of a cut
+    //     (`programCut`: the picture changes there anyway, so the drop is not seen - waiting out
+    //     the debounce put it half a second AFTER the cut, where it showed, 2026-11-28);
+    //   - nothing due: the last frame again.
+    // The wait stays inside [floor, ceiling] whatever happened before. A burst after a Wi-Fi hole,
+    // a delay change, a reconnect or a cut can no longer leave a frame standing in the queue (the
+    // 1.5.3 first-in-first-out kept one there: +33 ms on this output, for the rest of the show), so
+    // the output adds the same time in every show. The band is wider than a tick by `waitSlackNs`:
+    // that is the hysteresis every frame synchroniser needs. Arrival jitter, well under a
+    // millisecond on the strict playout timer, cannot cross it, so near a tick nothing flips back
+    // and forth; only the phone's drift against the Mac does, as ONE repeated or ONE dropped frame
+    // every few tens of minutes, as before. Only this output; the Bridge's own window and every
+    // other output keep their timing.
     //
     // The same tick holds the shot through a short gap: the extension puts up its "No Video"
     // picture a quarter-second after frames stop (AirliveDeviceSource.realFrameGrace), and the
@@ -244,17 +260,34 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
 
     /// Frames waiting for their tick (camera-ready or not yet converted), oldest first, and the
     /// last frame the camera was given (already camera-ready), for repeats. Guarded by `lock`.
-    private var _waiting: [CVPixelBuffer] = []
+    private var _waiting: [(buffer: CVPixelBuffer, arrivedNs: UInt64)] = []
     private var _lastFrame: CVPixelBuffer?
+    /// Ticks left in which a surplus frame is dropped at once (`programCut`). Guarded by `lock`.
+    private var _cutWaiverTicks = 0
+    /// One second of ticks after a cut.
+    private static let cutWaiverWindow = Int(ticksPerSecond)
     /// When the last program frame ARRIVED. Guarded by `lock`.
     private var _lastArrival: CFTimeInterval = 0
     /// Beyond this many waiting frames the oldest is dropped on arrival. Only reached when the
-    /// ticks stall; in steady state at most two wait (see `deliverTick`).
+    /// ticks stall; in steady state one or two wait (see "Pacing").
     private static let maxWaiting = 3
-    /// Ticks in a row with a frame to spare before one is dropped: half a second. A frame that
-    /// arrives early is gone from the surplus at the next tick; the phone gaining on the Mac
-    /// keeps it there.
+    /// The shortest wait: a frame that arrived this close before a tick goes out on the next one.
+    private static let waitFloorNs: Int64 = 1_000_000
+    /// Arrival jitter the choice must not react to: the strict playout timer wakes within a
+    /// millisecond (StrictTimer.swift), and the receiver's queue can add a few more when it is
+    /// busy with the network - all of it well inside this.
+    private static let waitSlackNs: Int64 = 5_000_000
+    /// The longest wait: the floor, one whole tick, and the slack - 39.3 ms.
+    private static let waitCeilingNs: Int64 = waitFloorNs + tickNs + waitSlackNs
+    /// Past the ceiling by more than this is a burst, skipped at once.
+    private static let burstWaitNs: Int64 = waitCeilingNs + tickNs
+    private static let tickNs: Int64 = nsPerSecond / ticksPerSecond
+    /// Ticks in a row past the ceiling before a frame is dropped: half a second. Jitter puts one
+    /// frame past it now and then; only the phone gaining on the Mac keeps them there (1.5.3).
     private static let surplusPersistence = 15
+    /// What this output adds to the camera's latency, at most - its card adds it to the figure:
+    /// the ceiling, rounded up to the 5 ms the figures are set in (LatencyFigure).
+    static let addedLatencyMs = 40
     /// Past the Bridge's own switch to black the program is flowing again as black; if nothing
     /// comes even then, the placeholder is the truth and is let through. Derived from the
     /// threshold, not a copy of it: when that went 1.0 -> 1.5 s a fixed 1.5 here ran out BEFORE
@@ -275,7 +308,8 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
     /// long recording can be checked against it. Touched only on `paceQueue`.
     private var framesRepeated: UInt64 = 0
     private var framesSkipped: UInt64 = 0
-    /// Consecutive ticks that left a frame to spare. Touched only on `paceQueue`.
+    /// Consecutive ticks whose oldest frame waited past the ceiling with a newer frame also due.
+    /// Touched only on `paceQueue`.
     private var surplusTicks = 0
 
     init(id: UUID = UUID(), label: String = "Virtual Camera") {
@@ -533,13 +567,21 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
     /// the caller's thread - the receiver's queue, which also serves its network and every tile.
     func send(_ pixelBuffer: CVPixelBuffer, timeNs: UInt64) {
         // `timeNs` is unused on purpose: what reaches the camera is stamped with the tick it goes
-        // out on. The parameter stays because the VideoOutput protocol has it and every other
-        // output needs it.
+        // out on, and a frame is chosen by how long it has waited since it ARRIVED here, on this
+        // output's own clock - every source (camera, Screen Mirroring, capture card, black filler)
+        // the same way, whatever its own timestamps mean. The parameter stays because the
+        // VideoOutput protocol has it and every other output needs it.
+        let arrivedNs = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
         guard _isLive else { return }
         _lastArrival = CACurrentMediaTime()
-        _waiting.append(pixelBuffer)
+        _waiting.append((pixelBuffer, arrivedNs))
         if _waiting.count > Self.maxWaiting { _waiting.removeFirst(_waiting.count - Self.maxWaiting) }
+    }
+
+    /// The program switched to another source. Any thread.
+    func programCut() {
+        lock.lock(); _cutWaiverTicks = Self.cutWaiverWindow; lock.unlock()
     }
 
     private func startPacing() {
@@ -547,15 +589,19 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
         let t = DispatchSource.makeTimerSource(flags: .strict, queue: paceQueue)
         let period = Self.nsPerSecond / Self.ticksPerSecond
         // A repeating dispatch timer keeps its own deadlines on the start + k x interval grid, so
-        // it does not drift; `deliverTick` still numbers each tick from the clock, not by counting.
+        // it does not drift; `deliverTick` numbers each tick by the timer's own fires (below).
         t.schedule(deadline: .now(), repeating: .nanoseconds(Int(period)), leeway: .nanoseconds(0))
-        t.setEventHandler { [weak self] in self?.deliverTick() }
+        // `data` is how many times the timer fired since the handler last ran (1, or more after a
+        // late wake-up): the tick count comes from the timer itself, never from rounding the clock.
+        t.setEventHandler { [weak self, weak t] in self?.deliverTick(fires: Int64(max(1, t?.data ?? 1))) }
         paceQueue.async { [weak self] in
             self?.gridOriginNs = DispatchTime.now().uptimeNanoseconds
             self?.lastTick = -1
             self?.framesRepeated = 0
             self?.framesSkipped = 0
             self?.surplusTicks = 0
+            // A cut waiver left from before an off/on would skip frames for no cut at all.
+            self?.lock.lock(); self?._cutWaiverTicks = 0; self?.lock.unlock()
         }
         t.resume()
         paceTimer = t
@@ -566,37 +612,50 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
         paceTimer = nil
     }
 
-    /// One tick: hand the camera exactly one frame - the oldest waiting one, or the last one again.
+    /// One tick: hand the camera exactly one frame - the oldest one due once the skip rules have
+    /// run (see "Pacing"), or the last one again.
     /// On `paceQueue`.
-    private func deliverTick() {
-        // The tick this wake-up belongs to, from the clock: a late wake-up still stamps its own
-        // grid time, and two wake-ups can never claim the same tick. The camera's clock is the
-        // host clock, which is what `uptimeNanoseconds` reads (mach absolute time).
+    private func deliverTick(fires: Int64) {
+        // The tick this wake-up belongs to, counted by the timer's own fires: a late wake-up still
+        // stamps its own grid time, and two wake-ups can never claim the same tick. Rounding the
+        // clock instead puts the count a whole tick ahead after one wake-up more than half a tick
+        // late, for good (field, 2026-11-28). The camera's clock is the host clock, which is what
+        // `uptimeNanoseconds` reads (mach absolute time).
         let nowNs = DispatchTime.now().uptimeNanoseconds
-        let elapsed = Int64(nowNs &- gridOriginNs)
-        let nearest = (elapsed * Self.ticksPerSecond + Self.nsPerSecond / 2) / Self.nsPerSecond
-        let tick = max(nearest, lastTick + 1)
+        let tick = lastTick + fires
         lastTick = tick
-        let tickNs = Int64(gridOriginNs) + tick * Self.nsPerSecond / Self.ticksPerSecond
-        let tickTime = CMTime(value: tickNs, timescale: CMTimeScale(Self.nsPerSecond))
+        let gridNs = Int64(gridOriginNs) + tick * Self.nsPerSecond / Self.ticksPerSecond
+        let tickTime = CMTime(value: gridNs, timescale: CMTimeScale(Self.nsPerSecond))
 
         lock.lock()
         guard _isLive, let sink = self.sink else { lock.unlock(); return }
         var next: CVPixelBuffer?
-        if !_waiting.isEmpty {
-            next = _waiting.removeFirst()
-            // Still two waiting after this one, tick after tick: the phone has gained a whole
-            // frame on the Mac. Drop the older of them - the delay goes back to one frame.
-            if _waiting.count >= 2 {
-                surplusTicks += 1
-                if surplusTicks >= Self.surplusPersistence {
-                    framesSkipped &+= UInt64(_waiting.count - 1)
-                    _waiting.removeFirst(_waiting.count - 1)
-                    surplusTicks = 0
-                }
-            } else {
-                surplusTicks = 0
-            }
+        var nextWaitNs: Int64 = 0
+        // From the moment this tick really runs - the frame leaves now - not from the grid time it
+        // is stamped with: the two can sit apart (logged as "tick ... from the grid"), and a wait
+        // measured from the grid made the choice see frames as older than they were (field,
+        // 2026-11-28: 45-66 ms for minutes, with one frame queued and nothing to skip).
+        let wokeNs = Int64(nowNs)
+        let waited = { (arrivedNs: UInt64) in wokeNs - Int64(arrivedNs) }
+        // Skip forward (see "Pacing"): only with a newer frame due, and only for drift that
+        // persists or a burst - never for one early arrival.
+        let surplus = {
+            self._waiting.count >= 2 && waited(self._waiting[0].arrivedNs) > Self.waitCeilingNs
+                && waited(self._waiting[1].arrivedNs) >= Self.waitFloorNs
+        }
+        surplusTicks = surplus() ? surplusTicks + 1 : 0
+        let justCut = _cutWaiverTicks > 0
+        if justCut { _cutWaiverTicks -= 1 }
+        while surplus(), surplusTicks >= Self.surplusPersistence || justCut
+                || waited(_waiting[0].arrivedNs) > Self.burstWaitNs {
+            _waiting.removeFirst()
+            framesSkipped &+= 1
+            surplusTicks = 0
+        }
+        if let first = _waiting.first, waited(first.arrivedNs) >= Self.waitFloorNs {
+            _waiting.removeFirst()
+            next = first.buffer
+            nextWaitNs = waited(first.arrivedNs)
         }
         let repeatFrame = next == nil && CACurrentMediaTime() - _lastArrival < Self.holdLimit ? _lastFrame : nil
         lock.unlock()
@@ -625,7 +684,10 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
             return
         }
         switch sink.send(frame, presentationTime: tickTime) {
-        case .sent:      framesSent &+= 1
+        case .sent:
+            framesSent &+= 1
+            // A new frame (not a repeat): how long it waited, checked against the band in the log.
+            if next != nil { latencyMeter.record(waitNs: nextWaitNs, gridOffsetNs: gridNs - wokeNs) }
         // Nobody has the camera open — the extension stops draining and the queue stays full.
         // That is the normal resting state of a virtual camera, not a fault, and calling it
         // one told operators the camera was broken whenever no app happened to have it open.

@@ -23,6 +23,9 @@ import AppKit
 final class HDMIOutput: VideoOutput {
     let id: UUID
     let kind: OutputKind = .hdmi
+    /// The frame goes to the layer the moment it is released; the display shows it on its own
+    /// next refresh, and a TV adds its own processing - neither is Bridge's, the card says so.
+    var addedLatencyMs: Int? { 0 }
     var label: String
 
     /// The target display, as a CGDirectDisplayID string.  Empty = "the second

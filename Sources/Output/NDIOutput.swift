@@ -219,6 +219,8 @@ private final class NDIRuntime {
 final class NDIOutput: VideoOutput {
     let id: UUID
     let kind: OutputKind = .ndi
+    /// Sent the moment the frame is released; the receiving app's own buffer is its own.
+    var addedLatencyMs: Int? { 0 }
 
     /// Card-visible failure (see VideoOutput.lastError).  Main-confined.
     private(set) var lastError: String?

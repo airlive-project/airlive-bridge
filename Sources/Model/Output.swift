@@ -105,6 +105,17 @@ protocol VideoOutput: AnyObject {
     /// True once `start()` has brought the transport up and frames are flowing.
     var isLive: Bool { get }
 
+    /// What this output adds to the camera's latency, at most, in ms - a FIXED property of how it
+    /// hands frames on, never a measurement (operator, 2026-11-28: one figure that changes only
+    /// with the latency buffer). nil = no figure (SRT / RTSP relay the camera's own stream).
+    /// A REQUIREMENT, not only an extension default: the cards read it through `any VideoOutput`,
+    /// and an extension-only member would always answer the default there.
+    var addedLatencyMs: Int? { get }
+    /// The program switched to another source. An output that paces frames on its own clock may
+    /// drop a spare frame right there, where the picture changes anyway. A requirement for the
+    /// same reason as `addedLatencyMs`.
+    func programCut()
+
     /// Last transport failure as an operator-facing one-liner (nil = healthy).
     /// Set by start/bind/connect failures and CLEARED on the next success — the
     /// card renders it in red, so a failed toggle never collapses into the same
@@ -146,6 +157,11 @@ protocol VideoOutput: AnyObject {
 }
 
 extension VideoOutput {
+    /// nil for the outputs that do not take decoded frames (SRT / RTSP relay the camera's own
+    /// stream; their latency is a different measure, not built yet).
+    var addedLatencyMs: Int? { nil }
+    /// Only the virtual camera paces on its own clock.
+    func programCut() {}
     func relayFormat(_ payload: Data) {}
     func relaySample(_ payload: Data, timestampMicros: Int64) {}
     func awaitFormat() {}
