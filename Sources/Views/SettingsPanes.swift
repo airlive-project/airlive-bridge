@@ -65,6 +65,8 @@ struct CamerasPane: View {
                 latencyHeader
                 SettingsDivider()
                 latencyChips
+                SettingsDivider()
+                cameraToBridge
             }
             SettingsGroup(title: "Security") {
                 SettingsRow(title: "Airlive receiver password",
@@ -77,6 +79,18 @@ struct CamerasPane: View {
         }
         .sheet(isPresented: $showPasswordSheet) {
             PasswordSheet(model: model, isPresented: $showPasswordSheet)
+        }
+    }
+
+    /// What the buffer adds up to, read only: the part every output's "Video latency" starts from.
+    /// Kept here, not on the rail (operator, 2026-11-28): the figure people act on is the one on the
+    /// output card; this is for checking and support.
+    private var cameraToBridge: some View {
+        SettingsRow(title: "Camera to Bridge",
+                    note: "From the camera sensor to Bridge output. Measured for cameras running Airlive Camera.") {
+            Text(model.cameraLatencyMs.map { "\($0) ms" } ?? "- ms")
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundColor(model.cameraLatencyMs == nil ? Theme.textFaint : Theme.textPrimary)
         }
     }
 
@@ -329,5 +343,96 @@ struct IntegrationsPane: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Password sheet
+
+/// Set, change or remove the Bridge password (Settings → Cameras).
+struct PasswordSheet: View {
+    @ObservedObject var model: BridgeModel
+    @Binding var isPresented: Bool
+    @State private var draft = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.md) {
+            Text(model.hasPassword ? "Change password" : "Set password")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(Theme.textPrimary)
+            Text("Protects your Airlive Camera channels - the iPhone enters it to connect. Screen Mirroring and HDMI / USB sources aren’t gated by it.")
+                .font(.system(size: 11)).foregroundColor(Theme.textFaint)
+                .fixedSize(horizontal: false, vertical: true)
+            if camerasOnline > 0 { disconnectWarning }
+            SecureField("Password", text: $draft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundColor(Theme.textPrimary)
+                .padding(.horizontal, Spacing.sm)
+                .frame(height: 32)
+                .background(RoundedRectangle(cornerRadius: Radius.button, style: .continuous).fill(Theme.bgApp))
+                .overlay(RoundedRectangle(cornerRadius: Radius.button, style: .continuous).stroke(Theme.stroke, lineWidth: 1))
+                .onSubmit { commit() }
+            HStack {
+                if model.hasPassword {
+                    Button("Remove") { model.setPassword(""); isPresented = false }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Theme.accentRed)
+                }
+                Spacer()
+                Button("Cancel") { isPresented = false }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(Theme.textSecondary)
+                Button { commit() } label: {
+                    Text("Save").font(.system(size: 12, weight: .semibold)).frame(width: 64, height: ControlMetrics.segmentHeight)
+                }
+                .bridgeButton(selected: !draft.isEmpty)
+                .disabled(draft.isEmpty)
+            }
+        }
+        .padding(Spacing.lg)
+        .frame(width: 340)
+        .background(Theme.bgPanel)
+    }
+
+    /// Cameras a save would cut off right now: Airlive video channels and the control link of a
+    /// Screen Mirroring + Remote Control channel - the receivers the password gates.
+    private var camerasOnline: Int {
+        model.channels.filter { ($0.kind == .airlive && $0.isConnected) || $0.controlConnected }.count
+    }
+
+    /// Saving (or removing) the password drops every gated connection at once (`setPassword` →
+    /// `disconnectNow`), so during a show it takes the cameras off air. Said in red, before the
+    /// click, never after (operator, 2026-10-07).
+    private var disconnectWarning: some View {
+        HStack(alignment: .top, spacing: Spacing.sm) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13))
+                .foregroundColor(Theme.accentRed)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(camerasOnline == 1 ? "1 camera will disconnect" : "\(camerasOnline) cameras will disconnect")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Theme.textPrimary)
+                Text("Setting, changing or removing the password drops every connected camera at once.")
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(Spacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Radius.button, style: .continuous)
+                        .fill(Theme.accentRed.opacity(0.12)))
+        .overlay(RoundedRectangle(cornerRadius: Radius.button, style: .continuous)
+                    .stroke(Theme.accentRed.opacity(0.45), lineWidth: 1))
+    }
+
+    private func commit() {
+        let pw = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pw.isEmpty else { return }
+        model.setPassword(pw)
+        draft = ""
+        isPresented = false
     }
 }

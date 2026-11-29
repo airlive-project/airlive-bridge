@@ -34,6 +34,28 @@ final class BridgeModel: ObservableObject {
 
     /// All channels, in display order.
     @Published var channels: [BridgeChannel] = []
+    /// Camera to Bridge latency: ONE number for the program, the audio delay to set. Written only
+    /// by `refreshCameraLatency` (CameraLatency.swift), which holds the rules.
+    @Published var cameraLatencyMs: Int?
+    /// A camera that can be measured is connected but has no number yet (its first 2-3 s).
+    @Published var cameraLatencyMeasuring = false
+    /// The "raise the latency buffer" card over the buffer row (BufferAdvice.swift).
+    @Published var bufferAdviceVisible = false
+    /// How the cameras' video is arriving, for the network row (NetworkStatus.swift).
+    @Published var signalSummary: SignalSummary = .noCameras
+    /// Closed by the operator: stays closed until the cameras recover or the buffer changes.
+    var bufferAdviceDismissed = false
+    /// The pending show, so a weak spell has to last before the card appears.
+    var bufferAdviceWork: DispatchWorkItem?
+
+    /// The camera on air is measured, so an output card can show camera + its fixed addition.
+    @Published var programLatencyMeasured = false
+    /// A figure is coming but not here yet: the camera on air WILL be measured (it answers clock
+    /// requests) and is in its first seconds - or, with black on air, a connected camera is. The
+    /// output cards spin instead of showing "-".
+    @Published var programLatencyPending = false
+    /// The channel whose measurement `cameraLatencyMs` holds. Internal for CameraLatency.swift.
+    var cameraLatencySourceID: UUID?
 
     /// Display name of the loaded/saved profile — the `.airliveprofile` FILE name
     /// (set by the app's Save/Open menu actions).  Shown in the window title, OBS
@@ -164,6 +186,8 @@ final class BridgeModel: ObservableObject {
         // right now, and sitting out the rest of the timer would broadcast that.
         autoSwitcher.refresh()
         refreshStayAwake()
+        refreshCameraLatency()   // a camera came or went: the number, or its spinner, follows
+        refreshBufferAdvice()    // a good camera leaving can make "most cameras weak" true
         // Tally: the director's border follows the buses for any live channel and goes dark on a
         // dead one; the phone's cue is re-sent only when ITS link returned.
         let border: TallyState = channel.anyConnected && mode == .multiview ? busTally(of: channel) : .off
@@ -221,7 +245,15 @@ final class BridgeModel: ObservableObject {
     @Published var latencyBuffer: LatencyPreset = .normal {
         didSet {
             guard latencyBuffer != oldValue else { return }
+            // Each channel drops its figure synchronously (BridgeChannel.delay), so every card
+            // spins at once and shows the new delay's figure, never the old one.
             channels.forEach { $0.delay = latencyBuffer }
+            dropCameraLatency()
+            // The advice was about the old buffer: it goes, and comes back only if the cameras
+            // are still weak on the new one (after their check).
+            bufferAdviceDismissed = false
+            hideBufferAdvice()
+            refreshBufferAdvice()
         }
     }
 
@@ -232,6 +264,8 @@ final class BridgeModel: ObservableObject {
     /// The only thread-safe view of the model the frame path is allowed to read — see
     /// ProgramBus.swift for why reading `programOutputs` directly is a crash.
     let programBus = ProgramBus()
+    /// The program source the taps were last wired to - a cut is told apart from a list edit.
+    private var lastRoutedProgramID: UUID?
 
     /// Records the program to a file (the footer of the Program Outputs rail). Fed from the same
     /// tap as every output, so a take is exactly what left the Bridge.
@@ -354,6 +388,8 @@ final class BridgeModel: ObservableObject {
         // without a connectivity edge — re-pick it so every output keeps carrying the program.
         channel.onVideoActiveChanged = { [weak self, weak channel] in
             guard let self, let channel else { return }
+            self.refreshBufferAdvice()   // "cameras sending video" changed: summary and advice follow
+            self.refreshCameraLatency()  // ... and whether the figure on air is measurable at all
             // Going Control-only takes the picture away as surely as a drop does, and auto's pool
             // is "connected WITH video". Without this the rotation only noticed at its next cut,
             // with the programme sitting on black until then if it was the camera on air.
@@ -361,6 +397,12 @@ final class BridgeModel: ObservableObject {
             guard channel.id == self.effectiveProgramID else { return }
             self.applyFeedMode(self.computeFeedMode())
         }
+        channel.onCameraLatencyChanged = { [weak self] in self?.refreshCameraLatency() }
+        channel.onExtraDelayChanged = { [weak self, weak channel] in
+            guard let self, let channel, channel.id == self.cameraLatencySourceID else { return }
+            self.dropCameraLatency()
+        }
+        channel.onSignalWeakChanged = { [weak self] in self?.refreshBufferAdvice() }
         channel.onTallyAllowedChanged = { [weak self, weak channel] in
             guard let self, let channel else { return }
             self.handleTallyAllowedChange(channel)
@@ -409,7 +451,12 @@ final class BridgeModel: ObservableObject {
         // Flip-flop like Studio's cutTransition: Preview → Program, and the OUTGOING
         // Program drops back into Preview (so you can cut straight back).  Suppress the
         // per-didSet tally so the swap emits ONE cue per camera, no red→off→green flash.
-        let outgoing = programID
+        // The one exception: nothing on air yet (the launch black, `programID == nil`). A hardware
+        // switcher would swap its Black source into Preview, but Bridge has no Black button to pick
+        // it back, so an empty Preview after the very first cut read as broken - and with one
+        // camera it stayed empty. Preview keeps the camera that just went live instead (operator,
+        // 2026-11-29). An empty CHANNEL on air is a real input and still swaps back as usual.
+        let outgoing = programID ?? p
         suppressTallySync = true
         programID = p
         previewID = outgoing
@@ -604,6 +651,12 @@ final class BridgeModel: ObservableObject {
         // no live video → continuous black.  handleConnectivityChange re-applies on drops.
         let mode = computeFeedMode()
         applyFeedMode(mode)
+        refreshCameraLatency()   // the camera on air changed: is its latency measured?
+        // routeProgram also runs for list edits: only a real change of source is a cut.
+        if pid != lastRoutedProgramID {
+            lastRoutedProgramID = pid
+            programBus.outputs.forEach { $0.programCut() }
+        }
 
         // Gate the passthrough outputs only when the BITSTREAM they carry actually changes.
         //
@@ -898,6 +951,7 @@ final class BridgeModel: ObservableObject {
         channels[index].stop()
         channels.remove(at: index)
         autoSwitcher.refresh()                        // the pool shrank; auto re-reads it
+        refreshBufferAdvice()                         // the network row's status re-reads it too
         channelAutosaveSubs.removeValue(forKey: id)   // its autosave sub dies with it
         tallyLinkUp.removeValue(forKey: id)
         TallyStore.shared.clear(id)   // don't leak the channel's tally entry
@@ -907,6 +961,7 @@ final class BridgeModel: ObservableObject {
         // Keep the switcher buses valid: a removed camera can't be PVW/PGM.
         if previewID == id { previewID = channels.first?.id }
         if programID == id { programID = nil }
+        refreshCameraLatency()   // the removed camera may have been the one the number came from
         routeProgram()       // re-wire the program tap after the list changed
         pushChannelOrder()   // re-number remaining channels' positions
 
@@ -999,8 +1054,10 @@ final class BridgeModel: ObservableObject {
             channel.start(order: index)
             applyAuth(to: channel)            // gate it with the current global password
         }
-        previewID = channels.first?.id        // stage the first camera (matches addChannel)
+        stageFirstChannel()                   // first camera in Preview, Program black
         selectedID = channels.first?.id
+        refreshCameraLatency()                // the old channels' figure, status and card go with them
+        refreshBufferAdvice()
 
         // 4. Rebuild outputs — all OFF (operator toggles them on).
         for cfg in profile.outputs {
@@ -1360,8 +1417,16 @@ final class BridgeModel: ObservableObject {
     private func seedFirstLaunchChannels() {
         for _ in 0 ..< Self.firstLaunchChannelCount { addChannel() }   // Cam 1, Cam 2, Cam 3
         selectedID = channels.first?.id
-        previewID = channels.first?.id
+        stageFirstChannel()
         clearUndoHistory()   // the seed isn't an operator action — ⌘Z must not strip the defaults
+    }
+
+    /// At launch the first channel is staged in Preview and nothing is on air: the outputs carry
+    /// black until the operator cuts (operator, 2026-11-28 - a camera must never reach the stream
+    /// by itself just because it connected first).
+    private func stageFirstChannel() {
+        previewID = channels.first?.id
+        programID = nil
     }
 
     /// Reconstruct a `VideoOutput` from a saved config (OFF — the caller never starts it).

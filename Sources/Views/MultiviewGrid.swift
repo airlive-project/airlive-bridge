@@ -357,16 +357,33 @@ private struct LivePane: View {
                 }
             }
             .overlay(alignment: .bottom) {
-            if showName {
-                // The name alone, regular weight like PREVIEW / PROGRAM: the tile itself already
-                // says whether the camera is there ("No camera"), so the dot repeated it.
-                Text(channel.name).font(.system(size: 10, weight: .regular)).foregroundColor(.white)
+            if showName || showsWeakIcon {
+                // The name, regular weight like PREVIEW / PROGRAM: the tile itself already says
+                // whether the camera is there ("No camera"), so a dot repeated it. A yellow Wi-Fi
+                // icon before it while the signal is weak - the rail's "Weak signal" tag, seen
+                // even with the rail hidden (operator, 2026-11-29: icon only, no text).
+                HStack(spacing: Spacing.xs) {
+                    if showsWeakIcon {
+                        Image(systemName: "wifi")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(Theme.accentYellow)
+                            .help("Weak signal: the picture may stutter")
+                    }
+                    if showName {
+                        Text(channel.name).font(.system(size: 10, weight: .regular)).foregroundColor(.white)
+                    }
+                }
                 .padding(.horizontal, Spacing.sm)
                 .padding(.vertical, 2)
                 .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Color.black.opacity(0.5)))
                 .padding(.bottom, Spacing.sm)
             }
         }
+    }
+
+    /// Weak, and judged so (not while re-checking); never over the "No signal" veil, which says more.
+    private var showsWeakIcon: Bool {
+        channel.signalWeak && !channel.signalChecking && !channel.signalLost && channel.videoActive
     }
 
     private var offline: some View {
@@ -381,14 +398,15 @@ private struct LivePane: View {
 
     /// Connected but silent past the threshold: the last picture stays under a dark veil, so the
     /// operator sees WHICH shot froze and that it is not live. Clears itself when frames return.
+    /// Red icon, white text: red alone on a tile would read as "on air" (operator, 2026-11-28).
     private var noSignal: some View {
         ZStack {
             Color.black.opacity(0.65)
             VStack(spacing: Spacing.xs) {
                 Image(systemName: "wifi.exclamationmark")
-                    .font(.system(size: 18)).foregroundColor(Theme.accentYellow)
+                    .font(.system(size: 18)).foregroundColor(Theme.accentRed)
                 Text("No signal")
-                    .font(.system(size: 10, weight: .semibold)).foregroundColor(Theme.accentYellow)
+                    .font(.system(size: 10, weight: .semibold)).foregroundColor(.white)
             }
         }
     }

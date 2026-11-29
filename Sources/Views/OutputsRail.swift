@@ -158,8 +158,9 @@ struct OutputsRail: View {
                                    output: output,
                                    isFirst: idx == 0,
                                    isLast: idx == model.programOutputs.count - 1,
-                                   onMoveUp:   { model.moveProgramOutput(from: IndexSet(integer: idx), to: idx - 1) },
-                                   onMoveDown: { model.moveProgramOutput(from: IndexSet(integer: idx), to: idx + 2) })
+                                   // Animated like the Channels rail's arrows, same timing.
+                                   onMoveUp:   { withAnimation(.railReorder) { model.moveProgramOutput(from: IndexSet(integer: idx), to: idx - 1) } },
+                                   onMoveDown: { withAnimation(.railReorder) { model.moveProgramOutput(from: IndexSet(integer: idx), to: idx + 2) } })
                     }
                     AddListRow(title: "Add output", rows: addOutputRows)
                 }
@@ -358,6 +359,9 @@ private struct OutputCard: View {
                     // to live only in Console).  Cleared by the next success.
                     if let error = output.lastError { errorRow(error) }
                 }
+                // Only while the output is on (operator, 2026-11-28): an off output has no latency to
+                // act on, and a kept figure from an earlier run invited people to trust a stale number.
+                if output.isLive, let added = output.addedLatencyMs { latencyRow(added: added) }
             }
         }
         // Removing a LIVE output cuts the stream — confirm first (an idle one deletes
@@ -368,6 +372,68 @@ private struct OutputCard: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("\(output.kind.displayName) is publishing right now - removing it stops the stream.")
+        }
+    }
+
+    /// Labels that only say what a figure is stay quiet; the figure is the bright part.
+    private static let quiet: Double = 0.55
+
+    /// Third row, under a hairline, shown while the output is on: the one figure to type into the
+    /// audio delay - camera to Bridge PLUS what this output adds, which is FIXED by how it hands
+    /// frames on (`VideoOutput.addedLatencyMs`), never measured (operator, 2026-11-28: the figure
+    /// changes only with the latency buffer). While the camera's part is on its way a spinner turns
+    /// in the figure's own place; "-" when the program is not a measured camera.
+    private func latencyRow(added: Int) -> some View {
+        VStack(spacing: Spacing.sm) {
+            Rectangle().fill(Theme.stroke).frame(height: 1)
+            HStack(spacing: Spacing.sm) {
+                Text("Video latency")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(Theme.textSecondary)
+                    .opacity(Self.quiet)
+                    .lineLimit(1)
+                    .help(latencyHelp(added: added))
+                Spacer(minLength: Spacing.sm)
+                if let figure = total(added: added) {
+                    latencyFigure(figure)
+                } else if model.programLatencyPending {
+                    // In the figure's own place, where the number will appear (operator,
+                    // 2026-11-28) - not beside the label, which never changes.
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.6)      // the small spinner is 16 pt; the label is 12
+                        .frame(width: 12, height: 12)
+                        .opacity(0.5)
+                        .help("Measuring")
+                } else {
+                    latencyFigure(nil)
+                }
+            }
+        }
+    }
+
+    /// Camera to this output: the measured camera on air, plus this output's fixed addition.
+    private func total(added: Int) -> Int? {
+        guard model.programLatencyMeasured, let camera = model.cameraLatencyMs else { return nil }
+        return camera + added   // both already on the 5 ms step (camera rounded at publish)
+    }
+
+    private func latencyHelp(added: Int) -> String {
+        let what = added > 0
+            ? "From the camera sensor to this output: Camera to Bridge plus \(added) ms for the \(output.kind.displayName)."
+            : "From the camera sensor to this output."
+        return what + " The app or screen showing it may add its own delay. Set the same delay on your audio."
+    }
+
+    /// Number, then a small "ms" - the same setting as the latency-buffer figure in Settings.
+    private func latencyFigure(_ ms: Int?) -> some View {
+        HStack(spacing: 5) {
+            Text(ms.map { "\($0)" } ?? "-")
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .foregroundColor(ms != nil ? Theme.textPrimary : Theme.textFaint)
+            Text("ms")
+                .font(.system(size: 10))
+                .foregroundColor(Theme.textFaint)
         }
     }
 
@@ -405,6 +471,7 @@ private struct OutputCard: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .foregroundColor(Theme.textSecondary)
+                    .opacity(Self.quiet)   // a fixed device name, not a field: quiet
                 Spacer(minLength: 0)
             } else {
                 nameField
@@ -704,7 +771,7 @@ private extension OutputKind {
 
 // MARK: - Settings footer
 
-/// Opens Settings. Bottom right, in the same footer shape as the password row bottom
+/// Opens Settings. Bottom right, in the same footer shape as the latency-buffer row bottom
 /// left (44 pt, panel fill, hairline on top), so the two rails end on the same line (operator,
 /// 2026-10-06).
 private struct SettingsFooter: View {
@@ -739,7 +806,7 @@ private struct CollapsedRecord: View {
     var body: some View {
         Button { recorder.toggle() } label: {
             Image(systemName: recorder.isRecording ? "record.circle.fill" : "record.circle")
-                .font(.system(size: 15))
+                .font(.system(size: 15, weight: .light))
                 .foregroundColor(recorder.isRecording ? Theme.accentRed : Theme.textSecondary)
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())
@@ -797,8 +864,9 @@ private struct RecordFooter: View {
                         // The icon is always there, in a fixed slot, so the label never jumps
                         // sideways when a take starts (operator, 2026-10-07): a grey ring-and-dot
                         // record mark idle, the matching ring-and-square stop in red while recording.
+                        // Light: the operator's call (2026-11-28), a quieter mark for a quiet footer.
                         Image(systemName: recorder.isRecording ? "stop.circle" : "record.circle")
-                            .font(.system(size: 13))
+                            .font(.system(size: 13, weight: .light))
                             .foregroundColor(recorder.isRecording ? Theme.accentRed : Theme.textSecondary)
                             .frame(width: 16)
                         if let start = recorder.startedAt {

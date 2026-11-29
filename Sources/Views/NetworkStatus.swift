@@ -1,6 +1,7 @@
-// NetworkStatus.swift - how THIS Mac is on the network, as the "Mac connection" row at the foot of
-// the Channels rail: Ethernet (quiet), Wi-Fi (yellow, with the reason behind an ⓘ), Offline (red), or
-// Local Network access blocked (red, with the button that opens the setting).
+// NetworkStatus.swift - how THIS Mac is on the network, as the network row at the foot of the
+// Channels rail: Ethernet or Wi-Fi (quiet; Wi-Fi with the reason for a cable behind an ⓘ), Offline
+// (red), or Local Network access blocked (red, with the button that opens the setting) - and, on the
+// same row, how the cameras' video is arriving (Normal / Checking / Weak signal / No cameras).
 //
 // It lived in the title bar first, which a full-screen window hides - the one moment an operator
 // is most likely to be on air - so it moved into the window itself (operator, 2026-10-25).
@@ -52,43 +53,39 @@ final class NetworkStatus: ObservableObject {
 }
 
 /// What the row (and the collapsed rail's icon) says about the Mac's link right now. Blocked
-/// outranks the link: on a cable or Wi-Fi alike, no phone can find the Bridge.
+/// outranks the link: on a cable or Wi-Fi alike, no phone can find the Bridge. Wi-Fi is not a
+/// fault in itself, so it is drawn quiet; the row's status turns yellow when the signal really is
+/// weak (operator, 2026-11-29).
 private struct NetworkLook {
     let icon: String
     let text: String
     let color: Color
 
-    static let wifiReason = "Ethernet is recommended for a stable stream: on Wi-Fi every camera frame crosses the air twice, phone to router and router to Mac."
+    static let wifiReason = "Wi-Fi: two radio hops, phone to router to Mac.\n\nEthernet: just one. Recommended."
 
     static func of(link: NetworkStatus.Link, blocked: Bool) -> NetworkLook? {
         if blocked { return NetworkLook(icon: "nosign", text: "Access off", color: Theme.accentRed) }
         switch link {
         case .ethernet: return NetworkLook(icon: "cable.connector", text: "Ethernet", color: Theme.textSecondary)
-        case .wifi:     return NetworkLook(icon: "wifi", text: "Wi-Fi", color: Theme.accentYellow)
+        case .wifi:     return NetworkLook(icon: "wifi", text: "Wi-Fi", color: Theme.textSecondary)
         case .none:     return NetworkLook(icon: "wifi.slash", text: "Offline", color: Theme.accentRed)
         case .other:    return nil
         }
     }
 }
 
-/// The "Mac connection" row - named for the MAC's link to the router, so nobody reads it as the
-/// cameras' (operator, 2026-10-25). Same height, weight and dividers as the Latency buffer and
-/// password rows below it, label left and state right. "Access off", not "Local access off": with
-/// the label and the Allow button the longer one overflows the 280 pt rail. Nothing is shown for a link that is neither cable nor
-/// Wi-Fi - there is nothing to advise.
+/// The network row at the foot of the Channels rail: how this Mac is on the network on the left,
+/// how the cameras' video is arriving on the right. Two facts, one line - the separate
+/// "Mac connection" label was dropped when the footer shrank to two rows (operator, 2026-11-29).
+/// A link that is neither cable nor Wi-Fi shows no link, only the status.
 struct NetworkFooter: View {
     @ObservedObject var status: NetworkStatus
+    @ObservedObject var model: BridgeModel
     @ObservedObject private var localNetwork = LocalNetworkAccess.shared
 
     var body: some View {
-        if let look = NetworkLook.of(link: status.link, blocked: localNetwork.blocked) {
-            HStack(spacing: Spacing.sm) {
-                Text("Mac connection")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(Theme.textSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
-                Spacer(minLength: Spacing.sm)
+        HStack(spacing: Spacing.sm) {
+            if let look = NetworkLook.of(link: status.link, blocked: localNetwork.blocked) {
                 HStack(spacing: 5) {
                     Image(systemName: look.icon)
                         .font(.system(size: 11, weight: .medium))
@@ -109,11 +106,56 @@ struct NetworkFooter: View {
                     InfoDot(text: NetworkLook.wifiReason)
                 }
             }
-            .padding(.horizontal, Spacing.md)
-            .frame(height: 44)
-            .background(Theme.bgPanel)
-            .overlay(Rectangle().frame(height: 1).foregroundColor(Theme.stroke), alignment: .top)
+            Spacer(minLength: Spacing.sm)
+            let signal = model.signalSummary
+            Text(signal.text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(signal.color)
+                .lineLimit(1)
         }
+        .padding(.horizontal, Spacing.md)
+        .frame(height: 44)
+        .background(Theme.bgPanel)
+        .overlay(Rectangle().frame(height: 1).foregroundColor(Theme.stroke), alignment: .top)
+    }
+}
+
+/// How the cameras' video is arriving, as one word for the network row. Judged over the connected
+/// cameras that send video; which camera is weak, the channel cards say.
+enum SignalSummary {
+    /// `notJudged`: only Screen Mirroring / capture sources are connected - their signal is not
+    /// measured, so the row says nothing rather than a "Normal" it cannot back.
+    case noCameras, notJudged, checking, normal, weak
+
+    var text: String {
+        switch self {
+        case .noCameras: return "No cameras"
+        case .notJudged: return ""
+        case .checking:  return "Checking"
+        case .normal:    return "Normal"
+        case .weak:      return "Weak signal"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .weak:   return Theme.accentYellow
+        case .normal: return Theme.textSecondary
+        case .noCameras, .notJudged, .checking: return Theme.textFaint
+        }
+    }
+}
+
+extension BridgeModel {
+    /// Derived from the channels; `refreshBufferAdvice` stores it in `signalSummary` (published)
+    /// on every weak-signal or check flip, connect, video on/off, channel removal, profile load
+    /// and buffer change.
+    var currentSignalSummary: SignalSummary {
+        let sending = sendingCameras
+        if sending.isEmpty { return channels.contains(where: \.isConnected) ? .notJudged : .noCameras }
+        if sending.contains(where: { $0.signalWeak && !$0.signalChecking }) { return .weak }
+        if sending.contains(where: \.signalChecking) { return .checking }
+        return .normal
     }
 }
 
@@ -144,7 +186,7 @@ struct NetworkIcon: View {
 
     private func help(_ look: NetworkLook) -> String {
         if localNetwork.blocked { return "Local Network access is off - click to allow" }
-        if status.link == .wifi { return "Mac connection: Wi-Fi - " + NetworkLook.wifiReason }
+        if status.link == .wifi { return NetworkLook.wifiReason }
         return "Mac connection: " + look.text
     }
 }

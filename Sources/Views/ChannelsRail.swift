@@ -46,9 +46,13 @@ struct ChannelsRail: View {
             header
             list
                 .frame(maxHeight: .infinity)
-            NetworkFooter(status: network)      // how THIS Mac is on the network
+            if model.bufferAdviceVisible {
+                BufferAdviceCard(model: model, network: network)  // most cameras weak: what to do
+            }
+            // Two rows (operator, 2026-11-29): the network and how the video is arriving, then the
+            // latency it arrives with and the buffer that sets it.
+            NetworkFooter(status: network, model: model)
             LatencyBufferFooter(model: model)   // ONE jitter buffer for every channel, behind a lock
-            SecurityFooter(model: model)        // ONE global password for the Bridge
         }
     }
 
@@ -80,12 +84,11 @@ struct ChannelsRail: View {
                 .padding(.vertical, Spacing.md)
             }
             // The footers as icons: a rail collapsed for the show must still say how the Mac is
-            // on the network, what the buffer is and whether a password is set (operator,
-            // 2026-10-25: people collapse the rails on air and lost all three).
+            // on the network and what the buffer is (operator, 2026-10-25: people collapse the
+            // rails on air and lost them). The password lives in Settings → Cameras only since
+            // 2026-11-28 - hardly anyone sets one.
             NetworkIcon(status: network)   // draws its own cell, none at all when there is nothing to say
             CollapsedLatency(model: model)
-                .railFooterCell()
-            CollapsedPassword(model: model)
                 .railFooterCell()
         }
     }
@@ -180,8 +183,10 @@ struct ChannelsRail: View {
                                 TallyStore.shared.clear(channel.id)
                                 model.removeChannel(channel.id)
                             },
-                            onMoveUp:   { model.moveChannel(from: IndexSet(integer: idx), to: idx - 1) },
-                            onMoveDown: { model.moveChannel(from: IndexSet(integer: idx), to: idx + 2) }
+                            // Animated, so the eye follows the card to its new place - an instant
+                            // jump read as "the names changed" (operator, 2026-11-29).
+                            onMoveUp:   { withAnimation(.railReorder) { model.moveChannel(from: IndexSet(integer: idx), to: idx - 1) } },
+                            onMoveDown: { withAnimation(.railReorder) { model.moveChannel(from: IndexSet(integer: idx), to: idx + 2) } }
                         )
                     }
                     AddListRow(title: "Add channel", rows: addSourceRows)
@@ -281,6 +286,7 @@ private struct ChannelRow: View {
                 .foregroundColor(Theme.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+            signalNote
             // The tuned extra delay stays VISIBLE with the settings collapsed — a faint
             // "+40 ms" next to the SOURCE (it delays the source, not the channel name),
             // so a delayed channel is never a surprise on air.
@@ -348,15 +354,54 @@ private struct ChannelRow: View {
     /// Signal status — is this camera's stream actually arriving?  The director spots a
     /// dropped phone at a glance (green Connected → grey Disconnected).  Whether it's on
     /// air is read from the center preview, not from this list.
+    /// Four states (operator, 2026-11-28): green good; yellow weak (frames keep missing their
+    /// slot), grey while it is being checked again on a new timeline; red lost (silent 1.5 s);
+    /// grey disconnected. The tile's "No signal" uses the same red icon over white words, so its
+    /// red never reads as the red "on air" frame (operator, 2026-11-28).
     private var statusLine: some View {
         let connected = channel.anyConnected   // combined channel: control link counts too
-        return Image(systemName: connected ? "wifi" : "wifi.slash")
+        let (symbol, color, help): (String, Color, String) =
+            !connected          ? ("wifi.slash", Theme.textFaint, "Disconnected")
+            : channel.signalLost ? ("wifi.exclamationmark", Theme.accentRed, "Signal lost")
+            : channel.signalWeak && channel.signalChecking ? ("wifi", Theme.textSecondary, "Checking the signal")
+            : channel.signalWeak ? ("wifi", Theme.accentYellow, "Weak signal: the picture may stutter")
+            : ("wifi", Theme.previewGreen, "Connected")
+        return Image(systemName: symbol)
             .font(.system(size: 12, weight: .medium))
-            .foregroundColor(connected ? Theme.previewGreen : Theme.textFaint)
+            .foregroundColor(color)
             // Same 28 pt column as the ordinal badge on the row below, so the two
             // left-edge elements line up instead of the icon floating off-grid.
             .frame(width: ControlMetrics.pillHeight, alignment: .center)
-            .help(connected ? "Connected" : "Disconnected")
+            .help(help)
+    }
+
+    /// The signal trouble in words, beside the source (operator, 2026-11-28: a yellow icon alone
+    /// did not say what it meant, and tags on every tile made the multiview shout). Only when
+    /// there is something to say; the tiles stay clean.
+    @ViewBuilder private var signalNote: some View {
+        if let (text, color) = signalNoteText {
+            // A tag, not loose text (operator, 2026-11-28): it reads as a status at a glance.
+            Text(text)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(color)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                                .fill(color.opacity(0.14)))
+                .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                            .stroke(color.opacity(0.45), lineWidth: 1))
+                .layoutPriority(1)   // the source name truncates first, never the warning
+        }
+    }
+
+    private var signalNoteText: (String, Color)? {
+        guard channel.anyConnected else { return nil }
+        if channel.signalLost { return ("No signal", Theme.accentRed) }
+        if channel.signalWeak && channel.signalChecking { return ("Checking", Theme.textSecondary) }
+        if channel.signalWeak { return ("Weak signal", Theme.accentYellow) }
+        return nil
     }
 
     // MARK: Name — the shared inline-editable element (single click to rename).
@@ -520,12 +565,84 @@ private struct ChannelSettingsView: View {
     }
 }
 
-// MARK: - Security footer (ONE button — set / change the Bridge password)
+// MARK: - Raise-the-buffer advice
 
-/// A single button pinned to the bottom of the Channels rail.  Setting a password
-/// IS turning auth on (it gates every channel); no password = open.  No toggle,
-/// no explanatory blurb — just the button, which opens a small sheet to enter /
-/// remove the password.  ACCESS control, not encryption (HMAC challenge; the
+/// Shown over the footer when most cameras' signal is weak (BufferAdvice.swift). Its arrow points
+/// down at the network row's "Weak signal", and the buffer figure below is outlined in the same
+/// yellow, so it reads as "this is the problem, that is what to change". Nothing shows while all
+/// is well. Closed with the x at its right.
+private struct BufferAdviceCard: View {
+    @ObservedObject var model: BridgeModel
+    @ObservedObject var network: NetworkStatus
+
+    /// Where the arrow sits from the bubble's right edge: over the network row's status word, which
+    /// ends at the row's 12 pt padding (half of "Weak signal", ~35 pt, plus that padding, minus the
+    /// bubble's inset).
+    private static let arrowFromRight: CGFloat = 35
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Spacing.sm) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.bufferAdviceTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Theme.accentYellow)
+                Text(advice)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Button { model.dismissBufferAdvice() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(Theme.textSecondary)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Close")
+        }
+        .padding(Spacing.sm)
+        .background(CalloutShape(arrowFromRight: Self.arrowFromRight).fill(Self.fill))
+        .overlay(CalloutShape(arrowFromRight: Self.arrowFromRight)
+                    .stroke(Theme.accentYellow.opacity(0.6), lineWidth: 1))
+        .padding(.horizontal, Spacing.md)
+        .padding(.bottom, Spacing.sm + CalloutShape.arrowHeight)
+    }
+
+    /// Opaque, so the rail does not show through the arrow: the yellow tint over the rail colour.
+    private static let fill = Color(red: 0.15, green: 0.14, blue: 0.07)
+
+    /// Both ways out at once, Ethernet or buffer, never one after the other: some rooms cannot run a
+    /// cable (operator, 2026-11-29). Ethernet is named only while the Mac is on Wi-Fi - and named as
+    /// Ethernet, not "cable": USB, HDMI and Thunderbolt are cables too, and none of them reach the router.
+    private var advice: String {
+        let onWiFi = network.link == .wifi
+        let canRaise = model.nextLatencyBuffer != nil
+        switch (onWiFi, canRaise) {
+        case (true, true):   return "Connect this Mac by Ethernet, or raise the latency buffer."
+        case (true, false):  return "Connect this Mac by Ethernet, or move the cameras closer to the router."
+        case (false, true):  return "Raise the latency buffer."
+        case (false, false): return "Move the cameras closer to the router."
+        }
+    }
+}
+
+/// A rounded box with a small arrow under it, `arrowFromRight` from its right edge.
+private struct CalloutShape: Shape {
+    let arrowFromRight: CGFloat
+    static let arrowHeight: CGFloat = 6
+    private let radius: CGFloat = 8
+
+    func path(in rect: CGRect) -> Path {
+        var p = Path(roundedRect: rect, cornerRadius: radius, style: .continuous)
+        let x = rect.maxX - arrowFromRight
+        p.move(to: CGPoint(x: x - Self.arrowHeight, y: rect.maxY))
+        p.addLine(to: CGPoint(x: x, y: rect.maxY + Self.arrowHeight))
+        p.addLine(to: CGPoint(x: x + Self.arrowHeight, y: rect.maxY))
+        return p
+    }
+}
 
 // MARK: - Latency buffer footer
 
@@ -556,16 +673,15 @@ private struct LatencyBufferFooter: View {
 
     var body: some View {
         HStack(spacing: Spacing.sm) {
-            // Same weight and colour as the password row below: these two are a pair of quiet
-            // footer settings, and a white label here would make one shout over the other.
-            // No "(ms)" here: a unit in brackets on a label is a unit that has not been put where
-            // it belongs, which is beside the figure. It rides with the number now.
-            Text("Latency buffer")
+            // The latency the video arrives with, and to its right the buffer that is part of it
+            // (operator, 2026-11-29): the figure is what other sources' delay is matched to.
+            Text("Latency")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(Theme.textSecondary)
                 .lineLimit(1)
                 .fixedSize()              // never wrap to two lines and double the row's height
-            InfoDot(text: LatencyPreset.explainer)
+                .help(Self.latencyHelp)
+            latencyFigure
             Spacer(minLength: Spacing.sm)
 
             // ONLY the picker dims. The lock guards the VALUE, so only the value should look
@@ -573,6 +689,7 @@ private struct LatencyBufferFooter: View {
             // reading what the setting means is exactly what stays allowed.
             // Sized by its own content now, so "400 ms" cannot be clipped by a number I guessed.
             picker
+                .help("Latency buffer. " + LatencyPreset.explainer)
                 .opacity(locked ? 0.4 : 1)
                 .disabled(locked)
 
@@ -590,6 +707,37 @@ private struct LatencyBufferFooter: View {
         .frame(height: 44)
         .background(Theme.bgPanel)
         .overlay(Rectangle().frame(height: 1).foregroundColor(Theme.stroke), alignment: .top)
+    }
+
+    private static let latencyHelp =
+        "Camera to Bridge, including the buffer. Add it to other sources' delay to keep them in step."
+
+    /// Camera to Bridge: the measured figure, a spinner while the first camera is measured, "-"
+    /// when nothing can be measured (Screen Mirroring, an older camera, no camera).
+    @ViewBuilder private var latencyFigure: some View {
+        if let ms = model.cameraLatencyMs {
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text("\(ms)")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundColor(Theme.textPrimary)
+                Text("ms")
+                    .font(.system(size: 10))
+                    .foregroundColor(Theme.textFaint)
+            }
+            .help(Self.latencyHelp)
+        } else if model.cameraLatencyMeasuring {
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.6)      // the small spinner is 16 pt; the label is 12
+                .frame(width: 12, height: 12)
+                .opacity(0.5)
+                .help("Measuring")
+        } else {
+            Text("-")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(Theme.textFaint)
+                .help(Self.latencyHelp)
+        }
     }
 
     /// The row shows the NUMBER; the names and their consequences live in the list.
@@ -619,8 +767,10 @@ private struct LatencyBufferFooter: View {
             .frame(height: 26)
             .background(RoundedRectangle(cornerRadius: Radius.button, style: .continuous)
                             .fill(Theme.bgSelected))
+            // Yellow while the advice above points at it; the lock beside it is left alone.
             .overlay(RoundedRectangle(cornerRadius: Radius.button, style: .continuous)
-                        .stroke(Theme.strokeDivider, lineWidth: 1))
+                        .stroke(model.bufferAdviceVisible ? Theme.accentYellow.opacity(0.8)
+                                                          : Theme.strokeDivider, lineWidth: 1))
             .contentShape(Rectangle())
         }
     }
@@ -644,148 +794,8 @@ private struct CollapsedLatency: View {
     }
 }
 
-/// The password row as its key, opening the same place (Settings → Cameras).
-private struct CollapsedPassword: View {
-    @ObservedObject var model: BridgeModel
-
-    var body: some View {
-        Button { SettingsPresenter.shared.open(at: .cameras) } label: {
-            Image(systemName: model.hasPassword ? "key.fill" : "key")
-                .font(.system(size: 12))
-                .foregroundColor(model.hasPassword ? Theme.accentBlue : Theme.textFaint)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(model.hasPassword ? "Airlive receiver password set" : "Set Airlive receiver password")
-    }
-}
-
-/// password is never sent).
-private struct SecurityFooter: View {
-    @ObservedObject var model: BridgeModel
-
-    var body: some View {
-        // Opens Settings on Cameras, where the password lives - not a second, older password
-        // window of its own (operator, 2026-10-07: one place per setting).
-        Button { SettingsPresenter.shared.open(at: .cameras) } label: {
-            HStack(spacing: Spacing.sm) {
-                // A KEY, not a padlock.  The padlock now means one specific thing in this app -
-                // "this control is fastened, click to release it" - and a second padlock two rows
-                // down, meaning something else entirely, would teach the operator to distrust both.
-                // A key is the right second noun: it is the thing you HAND someone, which is exactly
-                // what this row sets up - the secret a camera must present to be let in.
-                Image(systemName: model.hasPassword ? "key.fill" : "key")
-                    .font(.system(size: 12))
-                    .foregroundColor(model.hasPassword ? Theme.accentBlue : Theme.textFaint)
-                    .frame(width: 16)
-                // "Airlive receiver": the password guards ONLY the ARLV (Airlive Camera) receivers —
-                // AirPlay/HDMI channels have no auth handshake, so the generic wording overpromised.
-                Text(model.hasPassword ? "Airlive receiver password set" : "Set Airlive receiver password")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(Theme.textSecondary)
-                Spacer()
-                if model.hasPassword {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(Theme.accentBlue)
-                }
-            }
-            .padding(.horizontal, Spacing.md)
-            .frame(height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .background(Theme.bgPanel)
-        .overlay(Rectangle().frame(height: 1).foregroundColor(Theme.stroke), alignment: .top)
-    }
-}
-
-/// Set, change or remove the Bridge password (Settings → Cameras).
-struct PasswordSheet: View {
-    @ObservedObject var model: BridgeModel
-    @Binding var isPresented: Bool
-    @State private var draft = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.md) {
-            Text(model.hasPassword ? "Change password" : "Set password")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(Theme.textPrimary)
-            Text("Protects your Airlive Camera channels - the iPhone enters it to connect. Screen Mirroring and HDMI / USB sources aren’t gated by it.")
-                .font(.system(size: 11)).foregroundColor(Theme.textFaint)
-                .fixedSize(horizontal: false, vertical: true)
-            if camerasOnline > 0 { disconnectWarning }
-            SecureField("Password", text: $draft)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .foregroundColor(Theme.textPrimary)
-                .padding(.horizontal, Spacing.sm)
-                .frame(height: 32)
-                .background(RoundedRectangle(cornerRadius: Radius.button, style: .continuous).fill(Theme.bgApp))
-                .overlay(RoundedRectangle(cornerRadius: Radius.button, style: .continuous).stroke(Theme.stroke, lineWidth: 1))
-                .onSubmit { commit() }
-            HStack {
-                if model.hasPassword {
-                    Button("Remove") { model.setPassword(""); isPresented = false }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(Theme.accentRed)
-                }
-                Spacer()
-                Button("Cancel") { isPresented = false }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(Theme.textSecondary)
-                Button { commit() } label: {
-                    Text("Save").font(.system(size: 12, weight: .semibold)).frame(width: 64, height: ControlMetrics.segmentHeight)
-                }
-                .bridgeButton(selected: !draft.isEmpty)
-                .disabled(draft.isEmpty)
-            }
-        }
-        .padding(Spacing.lg)
-        .frame(width: 340)
-        .background(Theme.bgPanel)
-    }
-
-    /// Cameras a save would cut off right now: Airlive video channels and the control link of a
-    /// Screen Mirroring + Remote Control channel - the receivers the password gates.
-    private var camerasOnline: Int {
-        model.channels.filter { ($0.kind == .airlive && $0.isConnected) || $0.controlConnected }.count
-    }
-
-    /// Saving (or removing) the password drops every gated connection at once (`setPassword` →
-    /// `disconnectNow`), so during a show it takes the cameras off air. Said in red, before the
-    /// click, never after (operator, 2026-10-07).
-    private var disconnectWarning: some View {
-        HStack(alignment: .top, spacing: Spacing.sm) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 13))
-                .foregroundColor(Theme.accentRed)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(camerasOnline == 1 ? "1 camera will disconnect" : "\(camerasOnline) cameras will disconnect")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(Theme.textPrimary)
-                Text("Setting, changing or removing the password drops every connected camera at once.")
-                    .font(.system(size: 11))
-                    .foregroundColor(Theme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(Spacing.sm)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Radius.button, style: .continuous)
-                        .fill(Theme.accentRed.opacity(0.12)))
-        .overlay(RoundedRectangle(cornerRadius: Radius.button, style: .continuous)
-                    .stroke(Theme.accentRed.opacity(0.45), lineWidth: 1))
-    }
-
-    private func commit() {
-        let pw = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !pw.isEmpty else { return }
-        model.setPassword(pw)
-        draft = ""
-        isPresented = false
-    }
+extension Animation {
+    /// The ▲/▼ swap in both rails (Channels and Outputs): short enough that a run of clicks never
+    /// queues up behind it (operator, 2026-11-29).
+    static let railReorder = Animation.easeInOut(duration: 0.2)
 }

@@ -53,6 +53,13 @@ public struct AirlivePacket {
         case authChallenge     = 3
         case authResponse      = 4
         case authResult        = 5
+        /// A `sample` with the time the camera handed it to its socket in front: payload =
+        /// `[8 sendTime_us BE][the access unit]`, `sendTime` on the same clock as the header's
+        /// `timestamp_us` (still the capture PTS). Sent INSTEAD of `.sample`, and only to a
+        /// receiver that lists `sendTime` in its hello caps (camera chat, 2026-11-29), so old
+        /// receivers never see it. Lets the receiver judge the network by send-to-arrival, the
+        /// SRT way, so camera-side pauses (record start, lens switch) never read as a weak link.
+        case sampleSent        = 6
     }
 
     public let type: PacketType
@@ -500,6 +507,15 @@ public struct ControlMessage: Codable, Sendable {
     /// constructors for the coordinate space.
     public var pointX: Float?
     public var pointY: Float?
+    /// Clock sync (`clockSync` cap, camera chat 2026-11-22): `id` pairs a `clockPong` with its
+    /// `clockPing`; `t` is the camera's `session.synchronizationClock` in µs when it answered -
+    /// the same clock and formula as a frame's `timestamp_us`.  Additive: old peers ignore both.
+    public var id: Int?
+    public var t: Int64?
+    /// Which capture clock `t` is on: grows by one each time the camera's synchronizationClock
+    /// changes (a capture restart). Sent in every `clockPong` and, unasked, in `clockChanged`.
+    /// Additive: old peers ignore it (camera chat, 2026-11-28).
+    public var epoch: Int?
 
     public init(type: String,
                 state: StateSnapshot? = nil,
@@ -510,7 +526,10 @@ public struct ControlMessage: Codable, Sendable {
                 lutName: String? = nil,
                 hello: HelloMessage? = nil,
                 pointX: Float? = nil,
-                pointY: Float? = nil) {
+                pointY: Float? = nil,
+                id: Int? = nil,
+                t: Int64? = nil,
+                epoch: Int? = nil) {
         self.type = type
         self.state = state
         self.floatValue = floatValue
@@ -521,6 +540,9 @@ public struct ControlMessage: Codable, Sendable {
         self.hello = hello
         self.pointX = pointX
         self.pointY = pointY
+        self.id = id
+        self.t = t
+        self.epoch = epoch
     }
 
     // MARK: Convenience constructors
@@ -627,6 +649,11 @@ public struct ControlMessage: Codable, Sendable {
     /// Bridge can ship this before the camera handler exists.
     public static func forceKeyframe() -> ControlMessage {
         ControlMessage(type: "forceKeyframe")
+    }
+    /// Ask the camera for its capture-clock time; it answers `clockPong` with the same `id`.
+    /// Sent only to a camera that lists `clockSync` in its hello caps (see `CameraClock`).
+    public static func clockPing(id: Int) -> ControlMessage {
+        ControlMessage(type: "clockPing", id: id)
     }
     /// Request the camera's delivery mode: `"videoAndControl"` (default — sends its own
     /// H.264 proxy) or `"controlOnly"` (encoder OFF; control + tally only, video via

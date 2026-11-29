@@ -61,6 +61,27 @@ final class BridgeChannel: ObservableObject, Identifiable {
         didSet { if linkSilent != oldValue { onSignalLostChanged?() } }
     }
 
+    /// Weak signal: the network keeps making frames miss their slot - the picture visibly
+    /// stutters, though it is still there (rules in BridgeChannelReceiver.noteSignalQuality). A
+    /// yellow "Weak signal" tag on the channel's rail row and a yellow Wi-Fi icon on its multiview
+    /// tile; the director can cut away before it fails. Set by the receiver (main).
+    @Published var signalWeak = false {
+        didSet { if signalWeak != oldValue { onSignalWeakChanged?() } }
+    }
+
+    /// A weak camera started a new timeline (the delay changed, or the camera's path re-anchored)
+    /// and is being judged again: `signalWeak` stays true, the rail tag turns into a grey
+    /// "Checking" and the tile icon hides, and the verdict either clears both or brings the
+    /// yellow back. A reconnect does not check: it starts the camera from good. Set by the
+    /// receiver (main).
+    @Published var signalChecking = false {
+        didSet { if signalChecking != oldValue { onSignalWeakChanged?() } }
+    }
+
+    /// Fired on main when `signalWeak` or `signalChecking` flips. Set by `BridgeModel` (the
+    /// raise-the-buffer advice).
+    var onSignalWeakChanged: (() -> Void)?
+
     /// Connected, meant to send video, and silent: no picture is coming. Shown as "No signal",
     /// kept off the program (black instead) and out of Auto Cut's draw. A Control-only camera is
     /// quiet by nature, so silence there is not a lost picture.
@@ -79,6 +100,21 @@ final class BridgeChannel: ObservableObject, Identifiable {
     /// when a bus changes, so a camera that turns tally back ON would otherwise stay dark until the
     /// next cut; the model sends it its current cue. Set by `BridgeModel` at channel creation.
     var onTallyAllowedChanged: (() -> Void)?
+
+    /// This camera's measured time from its sensor to Bridge output, in ms (`CameraClock`). nil
+    /// until the delay has locked and a fast clock sample exists, and for anything that cannot be
+    /// measured (Screen Mirroring, a camera without `clockSync`). Set once per playout timeline by
+    /// the receiver (main), so it never flickers. The model turns these into one program number.
+    @Published var cameraLatencyMs: Int? {
+        didSet { if cameraLatencyMs != oldValue { onCameraLatencyChanged?() } }
+    }
+
+    /// Fired on main when `cameraLatencyMs` changes. Set by `BridgeModel` at channel creation.
+    var onCameraLatencyChanged: (() -> Void)?
+    /// Fired on main when `extraDelayMs` changes. The model otherwise HOLDS its figure while the
+    /// source camera re-locks (right for a lens switch or an outage), which here would show the
+    /// figure of the old delay for ~3 s (swift review, 2026-11-29).
+    var onExtraDelayChanged: (() -> Void)?
 
     /// "Has a live picture" gate for the no-signal overlay — a LOW-FREQUENCY
     /// published flag, NOT the per-frame buffer.  Set once when video starts,
@@ -195,7 +231,10 @@ final class BridgeChannel: ObservableObject, Identifiable {
     /// Capability strings the connected camera declared in its `hello` (e.g. "lut",
     /// "stabilization", "colorSpace", "focusPoint", "exposurePoint").  New-surface pickers gate
     /// on these — no flag (legacy camera) → that picker is hidden.  Cleared on disconnect.
-    @Published var peerCaps: [String] = []
+    @Published var peerCaps: [String] = [] {
+        // A camera that can be measured just introduced itself: the latency row starts its spinner.
+        didSet { if peerCaps != oldValue { onCameraLatencyChanged?() } }
+    }
     func hasCap(_ c: String) -> Bool { peerCaps.contains(c) }
 
     // ── Optimistic lens selection ─────────────────────────────────────────────────
@@ -248,8 +287,43 @@ final class BridgeChannel: ObservableObject, Identifiable {
     @Published var delay: LatencyPreset = .normal {
         didSet {
             guard delay != oldValue else { return }
+            // The figure belongs to the old delay: gone NOW, on main, before any card redraws
+            // (field, 2026-11-28: a card added the old figure up at once and kept it - lower
+            // buffer, BIGGER figure). A publish of the old timeline still on its way is turned away
+            // by `publishCameraLatency`, which checks the delay it was measured at.
+            cameraLatencyMs = nil
             receiver?.updateDelay(delay)
         }
+    }
+
+    /// The playout delay a camera latency must have been measured at to be shown, seconds.
+    private var effectiveDelaySeconds: Double { delay.seconds + Double(extraDelayMs) / 1000 }
+
+    /// The receiver measured a timeline's camera latency at `bufferSeconds`. Shown only if that is
+    /// still this channel's delay - never a stale figure from before a change. On main.
+    func publishCameraLatency(_ ms: Int, bufferSeconds: Double) {
+        guard abs(bufferSeconds - effectiveDelaySeconds) < BridgeChannelReceiver.delayChangeEpsilon else { return }
+        cameraLatencyMs = LatencyFigure.rounded(Double(ms))   // rounded ONCE, here: every view shows it as is
+    }
+
+    /// New timeline or gone: the figure goes, and so does a give-up - the next timeline tries again.
+    func clearCameraLatency() {
+        cameraLatencyMs = nil
+        cameraLatencyUnavailable = false
+    }
+
+    /// The receiver gave up on a figure for this timeline: the link never answered a clock request
+    /// fast enough to state it (BridgeChannelReceiver.giveUpCameraLatency). The card shows "-"
+    /// rather than a spinner that never ends. On main.
+    @Published var cameraLatencyUnavailable = false {
+        didSet { if cameraLatencyUnavailable != oldValue { onCameraLatencyChanged?() } }
+    }
+
+    /// Video this Bridge can measure: an Airlive Camera's own stream, from a build that answers
+    /// clock requests, on a link that has not been given up on. A combined channel's picture is
+    /// Screen Mirroring - never measured.
+    var sendsMeasurableVideo: Bool {
+        kind == .airlive && videoActive && hasCap("clockSync") && !cameraLatencyUnavailable
     }
 
     /// Hard ceiling for `extraDelayMs`.  This delay is paid in DECODED frames held in RAM
@@ -270,6 +344,8 @@ final class BridgeChannel: ObservableObject, Identifiable {
             let clamped = Swift.min(Swift.max(0, extraDelayMs), Self.maxExtraDelayMs)
             if clamped != extraDelayMs { extraDelayMs = clamped; return }   // re-entry settles at the bound
             guard extraDelayMs != oldValue else { return }
+            cameraLatencyMs = nil   // measured at the old delay, see `delay`
+            onExtraDelayChanged?()  // the model drops the shown figure too if it was this channel's
             receiver?.updateExtraDelay(extraDelayMs)
         }
     }
