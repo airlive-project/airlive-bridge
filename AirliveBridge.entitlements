@@ -14,6 +14,16 @@
   <true/>
 
   <!--
+    HDMI / USB Capture channels (webcam, capture card) read the device through AVFoundation.
+    Under the Hardened Runtime a camera is reachable ONLY with this entitlement: without it
+    `AVCaptureDevice.requestAccess(for: .video)` answers "denied" at once, with no prompt and
+    no entry in System Settings > Privacy > Camera, so the channel stayed black (2026-11-29).
+    The usage string is NSCameraUsageDescription in project.yml.
+  -->
+  <key>com.apple.security.device.camera</key>
+  <true/>
+
+  <!--
     Lets the app install its bundled Virtual Camera system extension.  This is a
     RESTRICTED entitlement: it only takes effect when the signature carries a
     provisioning profile that grants the System Extension capability, and macOS refuses

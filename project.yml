@@ -68,6 +68,11 @@ targets:
         # Capturing a UVC/HDMI capture card (the "HDMI / USB Capture" source) goes
         # through AVFoundation, which needs the camera-access usage string + grant.
         NSCameraUsageDescription: "Airlive Bridge needs camera access to capture video from a connected HDMI or USB capture device (such as a capture card)."
+        # macOS 14.4+: hand-gesture Reactions (confetti, balloons, fireworks) OFF by default for
+        # this app - a gesture by someone in shot must never paint effects into the live program.
+        # Only the default: an operator can still turn them on in Control Center, and a choice
+        # already saved for this app wins over it (operator, 2026-11-29).
+        NSCameraReactionEffectGesturesEnabledDefault: false
         NSBonjourServices:
           - _airlive._tcp
           - _ndi._tcp

@@ -33,6 +33,8 @@
 		<string>_airplay._tcp</string>
 		<string>_raop._tcp</string>
 	</array>
+	<key>NSCameraReactionEffectGesturesEnabledDefault</key>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Airlive Bridge needs camera access to capture video from a connected HDMI or USB capture device (such as a capture card).</string>
 	<key>NSHumanReadableCopyright</key>
