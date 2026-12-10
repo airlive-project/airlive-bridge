@@ -45,6 +45,9 @@ final class BridgeModel: ObservableObject {
     @Published var signalSummary: SignalSummary = .noCameras
     /// Closed by the operator: stays closed until the cameras recover or the buffer changes.
     var bufferAdviceDismissed = false
+    /// The operator opened the card by clicking "Weak signal": it stays while any camera is weak,
+    /// not only while most are (BufferAdvice.swift).
+    var bufferAdviceRequested = false
     /// The pending show, so a weak spell has to last before the card appears.
     var bufferAdviceWork: DispatchWorkItem?
 

@@ -20,11 +20,11 @@ extension BridgeModel {
     /// real, lasting case. The weak tag shows at once either way.
     private static let adviceAfter: TimeInterval = 20
 
-    /// The connected Airlive cameras that send video - the only sources whose signal is judged.
-    /// Screen Mirroring and HDMI/USB capture are never weak, so counting them would hide a weak
-    /// camera behind a capture card (swift review, 2026-11-29).
+    /// The connected Airlive cameras that send video and stamp their send times - the only sources
+    /// whose signal is judged. Screen Mirroring, HDMI/USB capture and cameras older than 1.1.5 are
+    /// never weak, so counting them would hide a weak camera behind them (swift review, 2026-11-29).
     var sendingCameras: [BridgeChannel] {
-        channels.filter { $0.kind == .airlive && $0.isConnected && $0.videoActive }
+        channels.filter { $0.kind == .airlive && $0.isConnected && $0.videoActive && $0.signalJudged }
     }
 
     /// More than half of the cameras sending video are weak (and there is at least one). A camera
@@ -36,16 +36,35 @@ extension BridgeModel {
         return weak * 2 > sending.count
     }
 
-    /// The card's title: one camera sending video, or several. No channel name - the operator may
-    /// rename it to anything, and the weak tile already says which one.
+    /// The card's title: one camera sending video, most of several, or - opened by hand - how many.
+    /// No channel name - the operator may rename it to anything, and the weak tile says which one.
     var bufferAdviceTitle: String {
-        sendingCameras.count > 1 ? "Weak signal on most cameras" : "Weak signal on camera"
+        let sending = sendingCameras
+        if sending.count <= 1 { return "Weak signal on camera" }
+        if mostCamerasWeak { return "Weak signal on most cameras" }
+        let weak = sending.filter { $0.signalWeak && !$0.signalChecking }.count
+        return "Weak signal on \(weak) of \(sending.count) cameras"
+    }
+
+    /// The operator clicked "Weak signal": the card at once, without the 20 s wait, or away again.
+    func toggleBufferAdvice() {
+        if bufferAdviceVisible { dismissBufferAdvice(); return }
+        bufferAdviceWork?.cancel()
+        bufferAdviceWork = nil
+        bufferAdviceDismissed = false
+        bufferAdviceRequested = true
+        bufferAdviceVisible = true
     }
 
     /// Re-evaluate on any weak-signal or check flip, connect or buffer change. On main.
     func refreshBufferAdvice() {
         let summary = currentSignalSummary
         if signalSummary != summary { signalSummary = summary }
+        // Opened by hand: kept while any camera is weak, gone (and the request with it) once none is.
+        if bufferAdviceRequested {
+            if summary == .weak { return }
+            bufferAdviceRequested = false
+        }
         guard mostCamerasWeak else {
             bufferAdviceWork?.cancel()
             bufferAdviceWork = nil
@@ -71,6 +90,7 @@ extension BridgeModel {
     /// The buffer changed: the card about the old one goes at once (it may come back, see
     /// `refreshBufferAdvice`). On main.
     func hideBufferAdvice() {
+        bufferAdviceRequested = false
         bufferAdviceWork?.cancel()
         bufferAdviceWork = nil
         if bufferAdviceVisible { bufferAdviceVisible = false }
@@ -79,6 +99,7 @@ extension BridgeModel {
     /// The operator closed the card.
     func dismissBufferAdvice() {
         bufferAdviceDismissed = true
+        bufferAdviceRequested = false
         bufferAdviceVisible = false
     }
 

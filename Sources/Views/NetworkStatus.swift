@@ -108,10 +108,14 @@ struct NetworkFooter: View {
             }
             Spacer(minLength: Spacing.sm)
             let signal = model.signalSummary
-            Text(signal.text)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(signal.color)
-                .lineLimit(1)
+            if signal == .weak {
+                WeakSignalButton(model: model)
+            } else {
+                Text(signal.text)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(signal.color)
+                    .lineLimit(1)
+            }
         }
         .padding(.horizontal, Spacing.md)
         .frame(height: 44)
@@ -120,11 +124,38 @@ struct NetworkFooter: View {
     }
 }
 
+/// "Weak signal" in the network row is a button: it brings back the advice card above it - closed
+/// by mistake, or wanted before its 20 s wait (operator, 2026-11-30). Hover lights it a little and
+/// puts the app's usual hover pill behind it, so it reads as clickable without a new control.
+private struct WeakSignalButton: View {
+    @ObservedObject var model: BridgeModel
+    @State private var hovering = false
+
+    var body: some View {
+        Button { model.toggleBufferAdvice() } label: {
+            Text(SignalSummary.weak.text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(SignalSummary.weak.color)
+                .brightness(hovering ? 0.15 : 0)
+                .lineLimit(1)
+                .padding(.horizontal, 6)
+                .frame(height: 22)
+                .background(RoundedRectangle(cornerRadius: Radius.button, style: .continuous)
+                                .fill(hovering ? Theme.bgHover.opacity(0.5) : Color.clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, -6)   // the pill's inset hangs past the row padding: the word stays put
+        .onHover { hovering = $0 }
+        .help(model.bufferAdviceVisible ? "Hide the advice" : "What to do")
+    }
+}
+
 /// How the cameras' video is arriving, as one word for the network row. Judged over the connected
 /// cameras that send video; which camera is weak, the channel cards say.
 enum SignalSummary {
-    /// `notJudged`: only Screen Mirroring / capture sources are connected - their signal is not
-    /// measured, so the row says nothing rather than a "Normal" it cannot back.
+    /// `notJudged`: only Screen Mirroring / capture sources / cameras older than 1.1.5 are
+    /// connected - their signal is not measured, so the row says nothing rather than a "Normal" it cannot back.
     case noCameras, notJudged, checking, normal, weak
 
     var text: String {

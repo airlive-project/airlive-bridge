@@ -605,7 +605,7 @@ private struct BufferAdviceCard: View {
         .padding(Spacing.sm)
         .background(CalloutShape(arrowFromRight: Self.arrowFromRight).fill(Self.fill))
         .overlay(CalloutShape(arrowFromRight: Self.arrowFromRight)
-                    .stroke(Theme.accentYellow.opacity(0.6), lineWidth: 1))
+                    .stroke(Theme.accentYellow.opacity(0.6), style: StrokeStyle(lineWidth: 1, lineJoin: .round)))
         .padding(.horizontal, Spacing.md)
         .padding(.bottom, Spacing.sm + CalloutShape.arrowHeight)
     }
@@ -628,18 +628,36 @@ private struct BufferAdviceCard: View {
     }
 }
 
-/// A rounded box with a small arrow under it, `arrowFromRight` from its right edge.
+/// A rounded box with a small arrow under it, `arrowFromRight` from its right edge - ONE outline,
+/// the arrow cut into the bottom edge. Drawn as a box plus a separate triangle, the stroke ran the
+/// box's bottom line straight across the arrow's base (operator, 2026-11-30: "box over the arrow").
 private struct CalloutShape: Shape {
     let arrowFromRight: CGFloat
     static let arrowHeight: CGFloat = 6
     private let radius: CGFloat = 8
 
     func path(in rect: CGRect) -> Path {
-        var p = Path(roundedRect: rect, cornerRadius: radius, style: .continuous)
-        let x = rect.maxX - arrowFromRight
-        p.move(to: CGPoint(x: x - Self.arrowHeight, y: rect.maxY))
-        p.addLine(to: CGPoint(x: x, y: rect.maxY + Self.arrowHeight))
-        p.addLine(to: CGPoint(x: x + Self.arrowHeight, y: rect.maxY))
+        let r = min(radius, rect.width / 2, rect.height / 2)
+        let tip = rect.maxX - arrowFromRight
+        let a = Self.arrowHeight
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+        p.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY),
+                 tangent2End: CGPoint(x: rect.maxX, y: rect.minY + r), radius: r)
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        p.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY),
+                 tangent2End: CGPoint(x: rect.maxX - r, y: rect.maxY), radius: r)
+        p.addLine(to: CGPoint(x: tip + a, y: rect.maxY))   // bottom edge, right to left,
+        p.addLine(to: CGPoint(x: tip, y: rect.maxY + a))   // down to the arrow's tip
+        p.addLine(to: CGPoint(x: tip - a, y: rect.maxY))   // and back up: no line across its base
+        p.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        p.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.maxY),
+                 tangent2End: CGPoint(x: rect.minX, y: rect.maxY - r), radius: r)
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        p.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY),
+                 tangent2End: CGPoint(x: rect.minX + r, y: rect.minY), radius: r)
+        p.closeSubpath()
         return p
     }
 }

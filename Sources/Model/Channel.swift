@@ -78,7 +78,15 @@ final class BridgeChannel: ObservableObject, Identifiable {
         didSet { if signalChecking != oldValue { onSignalWeakChanged?() } }
     }
 
-    /// Fired on main when `signalWeak` or `signalChecking` flips. Set by `BridgeModel` (the
+    /// The camera stamps its frames with their send time (camera 1.1.5+), so its signal is judged.
+    /// An older camera is never weak and never counts towards the advice or the status row: without
+    /// the stamp a late frame cannot be told from a pause on the phone (operator, 2026-11-30). Set
+    /// by the receiver (main).
+    @Published var signalJudged = false {
+        didSet { if signalJudged != oldValue { onSignalWeakChanged?() } }
+    }
+
+    /// Fired on main when `signalWeak`, `signalChecking` or `signalJudged` flips. Set by `BridgeModel` (the
     /// raise-the-buffer advice).
     var onSignalWeakChanged: (() -> Void)?
 

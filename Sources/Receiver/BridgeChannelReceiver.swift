@@ -229,10 +229,6 @@ final class BridgeChannelReceiver: ChannelReceiver {
     private var lastLateAt: TimeInterval = 0
     /// When the weak condition last held (late frames in `weakLateSeconds` seconds of the window).
     private var lastWeakEvidenceAt: TimeInterval = 0
-    /// Until when late frames are put down to a camera-side pause (`noteCameraEvent`). On `queue`.
-    private var cameraEventUntil: TimeInterval = 0
-    /// The lens of the last state snapshot, to tell a lens switch. On `queue`.
-    private var lastSnapshotLens: String?
     private var signalWeak = false
     /// Weak, and being judged again on a new timeline (`signalChecking` on the channel).
     private var signalChecking = false
@@ -313,8 +309,9 @@ final class BridgeChannelReceiver: ChannelReceiver {
     /// Send-to-arrival of the camera's frames (`sampleSent`), for the weak-signal judgement.
     /// Replaced on every connection. Queue-confined.
     private var networkPath = NetworkPath()
-    /// This connection's camera stamps its frames with their send time: the network is judged by
-    /// that alone, and the camera-side-pause guesses below are not needed for it.
+    /// This connection's camera stamps its frames with their send time. Only such a camera is
+    /// judged at all: without the stamp a late frame cannot be told apart from a pause on the
+    /// phone, so older cameras (1.1.4 and before) get no tag and no advice (operator, 2026-11-30).
     private var hasSendTime = false
     /// The newest frame's send-to-arrival growth over its best (s), and the worst in this second.
     private var pathGrowth: Double = 0
@@ -962,6 +959,7 @@ final class BridgeChannelReceiver: ChannelReceiver {
                 au = split.au
                 if !hasSendTime {
                     hasSendTime = true
+                    publishSignalState()
                     print("[BridgeReceiver \(src)] 📶 camera stamps send times - the network is judged by send-to-arrival")
                 }
                 noteSendTime(micros: split.sendMicros, at: CACurrentMediaTime())
@@ -1178,21 +1176,19 @@ final class BridgeChannelReceiver: ChannelReceiver {
         cancelAuthStallTimer()
     }
 
-    /// Everything the weak-signal judgement and the camera-pause guesses learned from the last
-    /// connection: none of it may leak into the next (swift review, 2026-11-29 - a stale capture
-    /// time read as "frames never sent", a stale lens as a lens switch, and late frames from the
-    /// old link could add up with the new link's within the 10 s window).
+    /// Everything the weak-signal judgement learned from the last connection: none of it may leak
+    /// into the next (swift review, 2026-11-29 - late frames from the old link could add up with
+    /// the new link's within the 10 s window, and an old send-time baseline is on another clock).
     private func resetSignalJudgement() {
         setSignalWeak(false)
         recentLate.removeAll()
         lastLateAt = 0
         lastWeakEvidenceAt = 0
-        cameraEventUntil = 0
-        lastSnapshotLens = nil
         lastCaptureTime = 0
         lastScheduledOutput = 0
         networkPath = NetworkPath()
         hasSendTime = false
+        publishSignalState()
         pathGrowth = 0
         pathLogWorst = 0
         pathSecondWorst = 0
@@ -1333,7 +1329,6 @@ final class BridgeChannelReceiver: ChannelReceiver {
         print("[BridgeReceiver \(src)] 🔊 camera clock changed (epoch \(epoch), \(how)) - measuring again")
         clearCameraLatency()
         networkPath.reset()   // send times are on the camera's clock: the old baseline is void
-        noteCameraEvent("capture restarted")   // the camera rebuilt its session: a stall of its own
     }
 
     // MARK: - Send-to-arrival (cameras with the `sendTime` cap)
@@ -1341,8 +1336,8 @@ final class BridgeChannelReceiver: ChannelReceiver {
     // A camera that stamps each frame with the moment it handed it to its socket lets the network
     // be judged on its own, the way SRT does: whatever the camera did before sending moves the
     // stamp too. For such a camera a frame counts towards "Weak signal" only if the network ALONE
-    // made it late - its transit grew past the buffer - and none of the camera-side-pause guesses
-    // below apply. Measured only: the playout schedule never reads it.
+    // made it late - its transit grew past the buffer. Measured only: the playout schedule never
+    // reads it.
 
     /// One summary line this often: the worst growth of the period. Ordinary Wi-Fi already puts
     /// the worst frame of every second 70-120 ms over the best (field, 2026-11-29, 15 Pro Max on
@@ -1382,45 +1377,6 @@ final class BridgeChannelReceiver: ChannelReceiver {
     }
 
     private static func msInt(_ seconds: Double) -> Int { Int((seconds * 1000).rounded()) }
-
-    // MARK: - Camera-side stalls are not a weak signal
-    //
-    // "Weak signal" means the NETWORK is too slow for the delay. A camera that rebuilds its capture
-    // - record start / stop (sensor 1080p <-> 4K), a lens switch, a session restart - stops
-    // sending for up to a second, and the frames after that come late too, on a perfectly good
-    // network (field, 2026-11-28: every record start lit the tag and suggested a bigger buffer,
-    // which would not have helped). The camera does not report recording, so the stream itself
-    // tells: a jump in its capture timestamps (frames the camera never sent) is the camera's own
-    // stall. On a network hole the timestamps stay continuous - the frames are late, not missing.
-    // For `cameraEventGrace` after such an event late frames do not count as weak; if they go on
-    // after that, it is the network and the tag lights as usual (operator: rarer beats false).
-    // These are GUESSES, kept only for cameras without the `sendTime` cap (1.1.4 and older): a
-    // camera that stamps its send times is judged by measurement instead (above), and the
-    // guesses are ignored for it. Delete them once no such camera is in use.
-
-    /// How long after a camera-side event late frames are not held against the network.
-    private static let cameraEventGrace: TimeInterval = 3
-    /// A gap in capture times this long means frames the camera never sent: three frame times.
-    private static let cameraGapSeconds: TimeInterval = 0.1
-
-    /// Mark a camera-side stall now. On `queue`.
-    private func noteCameraEvent(_ what: String) {
-        let now = CACurrentMediaTime()
-        if now >= cameraEventUntil {
-            let rule = hasSendTime ? "judged by send-to-arrival"
-                                   : "late frames for \(Int(Self.cameraEventGrace)) s are not counted as weak signal"
-            print("[BridgeReceiver \(src)] 📷 camera-side pause (\(what)) - \(rule)")
-        }
-        cameraEventUntil = now + Self.cameraEventGrace
-    }
-
-    /// A jump in capture timestamps since the last frame = the camera did not send the frames in
-    /// between. On `queue`, per frame, before `noteTimeliness`.
-    private func noteCameraGap(capture: TimeInterval) {
-        if lastCaptureTime > 0, capture - lastCaptureTime > Self.cameraGapSeconds {
-            noteCameraEvent("\(Int(((capture - lastCaptureTime) * 1000).rounded())) ms of frames never sent")
-        }
-    }
 
     /// Record a reply and log the latency it gives: the newest frame's scheduled output minus its
     /// capture moment on this Mac's clock. Logged only once the delay has locked - the first
@@ -1569,7 +1525,6 @@ final class BridgeChannelReceiver: ChannelReceiver {
         let arrival = CACurrentMediaTime()
         let scheduledMacTime = playoutTime(iphonePTS: TimeInterval(packetTimestamp) / 1_000_000.0,
                                            arrivedAt: arrival)
-        noteCameraGap(capture: TimeInterval(packetTimestamp) / 1_000_000.0)
         noteTimeliness(spare: scheduledMacTime - arrival, at: arrival)
         lastCaptureTime = TimeInterval(packetTimestamp) / 1_000_000.0
         lastScheduledOutput = scheduledMacTime
@@ -1745,14 +1700,13 @@ final class BridgeChannelReceiver: ChannelReceiver {
 
     /// Weak-signal bookkeeping for one frame (rules on `recentLate`). On `queue`.
     private func noteSignalQuality(late: Bool, at now: TimeInterval) {
+        // Only a camera that stamps its send times is judged (`hasSendTime`): without the stamp a
+        // late frame may be the phone's own pause, and a wrong "Weak signal" is worse than none.
         // Before the delay locks the schedule is still being measured and frames always look late
         // (field, 2026-11-28: every connect lit "Weak signal" on a good network). Not evidence.
-        guard playoutLocked else { return }
-        // The network's part of the lateness: by send-to-arrival for a camera that stamps it (late
-        // only if the transit alone outgrew the buffer), else everything outside a camera-side pause.
-        let networkLate = hasSendTime
-            ? late && pathGrowth > bufferSeconds + Self.resumeSlack
-            : late && now >= cameraEventUntil
+        guard hasSendTime, playoutLocked else { return }
+        // Late by the network alone: the frame's transit outgrew the buffer.
+        let networkLate = late && pathGrowth > bufferSeconds + Self.resumeSlack
         if networkLate {
             lastLateAt = now
             if recentLate.last.map({ $0.rounded(.down) }) != now.rounded(.down) {
@@ -1815,9 +1769,10 @@ final class BridgeChannelReceiver: ChannelReceiver {
     /// shows a combination the receiver was never in. On `queue`.
     private func publishSignalState() {
         guard !controlSide else { return }
-        let isWeak = signalWeak, checking = signalChecking
+        let isWeak = signalWeak, checking = signalChecking, judged = hasSendTime
         DispatchQueue.main.async { [weak self] in
             guard let channel = self?.channel else { return }
+            if channel.signalJudged != judged { channel.signalJudged = judged }
             if channel.signalWeak != isWeak { channel.signalWeak = isWeak }
             if channel.signalChecking != checking { channel.signalChecking = checking }
         }
@@ -2223,12 +2178,6 @@ final class BridgeChannelReceiver: ChannelReceiver {
     /// `remoteCoalesceSeconds`, no matter how fast the phone sends.
     private func publishRemote(_ snapshot: StateSnapshot) {
         peerSendsVideo = snapshot.videoActive
-        // A lens switch rebuilds the camera's capture: the frames around it are late by the camera's
-        // doing, not the network's (see `cameraEventUntil`).
-        if let lens = snapshot.lens, lens != lastSnapshotLens {
-            if lastSnapshotLens != nil { noteCameraEvent("lens \(lens)") }
-            lastSnapshotLens = lens
-        }
         if remoteFlushScheduled {
             pendingRemote = snapshot               // within window — defer the latest
             return
