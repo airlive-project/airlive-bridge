@@ -35,6 +35,27 @@
     <description>Most recent updates to Airlive Bridge</description>
     <language>en</language>
     <item>
+      <title>Airlive Bridge 1.6.2</title>
+      <pubDate>Sun, 20 Dec 2026 09:07:34 GMT</pubDate>
+      <sparkle:version>27</sparkle:version>
+      <sparkle:shortVersionString>1.6.2</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul>
+<li>Virtual Camera: when it isn't available, Bridge says exactly why and offers the one button that fixes it.</li>
+<li>Remove Virtual Camera is now in Settings &gt; Outputs.</li>
+<li>One colour rule on every output: red when it failed, yellow when one step fixes it.</li>
+<li>Check for Updates is now at the bottom of Settings.</li>
+<li>Shortcuts menu: turn shortcuts and key hints on or off, and choose whether they work in other apps.</li>
+<li>Steadier Virtual Camera timing.</li>
+<li>Webcam and capture-card channels no longer stay black.</li>
+<li>Bug fixes.</li>
+</ul>]]></description>
+      <enclosure
+        url="https://github.com/airlive-project/airlive-bridge/releases/download/v1.6.2/Airlive-Bridge.dmg"
+        length="11831797"  type="application/octet-stream"
+        sparkle:edSignature="8z/xYUBGscsUBLCyWZs+msSCUdNH2nIB1/FWsQONpgVQX7kFXFTn9X66Nfh1v1jSftExozUZh0xs3N7AfnAQDA==" />
+    </item>
+    <item>
       <title>Airlive Bridge 1.6.1</title>
       <pubDate>Fri, 06 Nov 2026 22:29:10 +0000</pubDate>
       <sparkle:version>26</sparkle:version>
