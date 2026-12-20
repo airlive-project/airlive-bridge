@@ -73,7 +73,7 @@ struct MultiviewGrid: View {
         if let preview = model.previewChannel() {
             LensQuickRow(channel: preview)
         } else {
-            Text("Stage a camera to pick its lens")
+            Text("Stage an Airlive Camera to pick its lens")
                 .font(.system(size: 11)).foregroundColor(Theme.textFaint)
                 .frame(height: ControlMetrics.tileHeight)   // the bar keeps its height either way
         }
@@ -122,7 +122,9 @@ struct MultiviewGrid: View {
                 }
                 .opacity((channel.remoteControlConnected && channel.remoteControlAllowed) ? 1 : 0.4)
             } else {
-                Text("Stage a camera to pick its lens")
+                // Something IS staged, but no camera reports lenses on it: not an Airlive Camera,
+                // or one not connected yet.
+                Text("Connect an Airlive Camera to pick its lens")
                     .font(.system(size: 11)).foregroundColor(Theme.textFaint)
                     .frame(height: ControlMetrics.tileHeight)
             }

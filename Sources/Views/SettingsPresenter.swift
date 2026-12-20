@@ -83,13 +83,33 @@ final class SettingsPresenter: NSObject, NSWindowDelegate {
         window?.close()
     }
 
-    /// Leave Settings, then run `action` (Check for Updates). Asks first when something is
-    /// pending; staying put is a valid answer, and then nothing runs.
-    func leave(then action: @escaping () -> Void) {
-        resolvePending { [weak self] proceed in
-            guard proceed else { return }
-            self?.window?.close()
-            DispatchQueue.main.async(execute: action)   // after the modal session has ended
+    // MARK: - Update check over Settings
+
+    /// Set while a check started here has the modal session paused.
+    private var pausedForUpdater = false
+
+    /// Check for updates WITHOUT closing Settings (operator, 2026-12-13: the window vanished on a
+    /// plain check). Sparkle's window could not take clicks under this modal session, so the
+    /// session pauses - Settings stays open behind it - and resumes when the check ends
+    /// (UpdateGate reports every finished cycle). Sparkle's own alerts are modal themselves.
+    func checkForUpdates() {
+        guard let updater = dependencies?.updater, updater.canCheckForUpdates else { return }
+        if let window, NSApp.modalWindow === window {
+            pausedForUpdater = true
+            NSApp.abortModal()
+        }
+        DispatchQueue.main.async { updater.checkForUpdates() }   // after the session has ended
+    }
+
+    func resumeAfterUpdater() {
+        guard pausedForUpdater else { return }
+        pausedForUpdater = false
+        guard let window, window.isVisible else { return }   // closed meanwhile: nothing to resume
+        // On the run loop, as in `open`: never inside a main-queue block.
+        RunLoop.main.perform { [weak self] in
+            guard self?.window === window, NSApp.modalWindow == nil else { return }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.runModal(for: window)
         }
     }
 
@@ -148,6 +168,7 @@ final class SettingsPresenter: NSObject, NSWindowDelegate {
         // A key chip still listening must not outlive the window: it would keep every shortcut
         // muted and swallow the next key pressed anywhere (a Space cut included).
         dependencies?.shortcuts.endActiveRecording?()
+        pausedForUpdater = false   // nothing left to resume; a later cycle must not reopen a session
         draft?.discard()   // nothing pending outlives the window (also clears a guide preview)
         draft = nil
         window = nil

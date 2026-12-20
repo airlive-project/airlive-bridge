@@ -135,11 +135,15 @@ final class SRTOutput: VideoOutput {
 
     /// Card-visible failure (see VideoOutput.lastError).  Main-confined; reuses
     /// `onConnectionChanged` as the re-render nudge so no extra plumbing is needed.
-    private(set) var lastError: String?
-    private func reportError(_ message: String?) {
+    private(set) var notice: OutputNotice?
+    var lastError: String? { notice?.text }
+    /// `tone` follows the one card rule (OutputNotice.Tone): .action when the line names the step
+    /// that makes the output work, .problem when it simply failed.
+    private func reportError(_ message: String?, tone: OutputNotice.Tone = .problem) {
+        let notice = message.map { OutputNotice(text: $0, tone: tone) }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.lastError != message else { return }
-            self.lastError = message
+            guard let self, self.notice != notice else { return }
+            self.notice = notice
             self.onConnectionChanged?()
         }
     }
@@ -281,7 +285,7 @@ final class SRTOutput: VideoOutput {
 
     private func connect(to dest: String) {
         guard SRTRuntime.shared.loadIfNeeded() else {   // RETRIES the dlopen — picks up libsrt installed since launch
-            reportError("SRT runtime isn't available - install it with `brew install srt`")
+            reportError("SRT runtime isn't available - install it with `brew install srt`", tone: .action)
             isLive = false; return
         }
         guard let (host, port) = Self.parse(dest) else {
@@ -289,7 +293,7 @@ final class SRTOutput: VideoOutput {
                 lastInvalidDestLogged = dest
                 print("[SRTOutput \(label)] ❌ invalid destination '\(dest)' — expected srt://host:port")
             }
-            reportError("Invalid destination - expected srt://host:port")
+            reportError("Invalid destination - expected srt://host:port", tone: .action)
             isLive = false; return
         }
         lastInvalidDestLogged = nil

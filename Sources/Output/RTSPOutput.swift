@@ -52,7 +52,8 @@ final class RTSPOutput: VideoOutput {
     /// decodes immediately instead of waiting out the camera's keyframe interval (up to 15 s).
     var onPlay: (() -> Void)?
     /// Card-visible failure (see VideoOutput.lastError).  Main-confined.
-    private(set) var lastError: String?
+    private(set) var notice: OutputNotice?
+    var lastError: String? { notice?.text }
     /// Fires on MAIN when `lastError` changes — the model nudges objectWillChange
     /// so the card re-renders (VideoOutput isn't observable).
     var onStateChanged: (() -> Void)?
@@ -177,7 +178,7 @@ final class RTSPOutput: VideoOutput {
             l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
         } catch {
             print("[RTSP \(label)] ❌ listen on \(port) failed: \(error)")
-            reportError("Port \(port) is busy - quit the app holding it, then toggle again")
+            reportError("Port \(port) is busy - quit the app holding it, then toggle again", tone: .action)
             isLive = false
             return
         }
@@ -200,10 +201,13 @@ final class RTSPOutput: VideoOutput {
 
     /// Publish/clear the card-visible failure line (main-confined; `onStateChanged`
     /// nudges the model so the card re-renders).
-    private func reportError(_ message: String?) {
+    /// `tone` follows the one card rule (OutputNotice.Tone): .action when the line names the step
+    /// that makes the output work, .problem when it simply failed.
+    private func reportError(_ message: String?, tone: OutputNotice.Tone = .problem) {
+        let notice = message.map { OutputNotice(text: $0, tone: tone) }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.lastError != message else { return }
-            self.lastError = message
+            guard let self, self.notice != notice else { return }
+            self.notice = notice
             self.onStateChanged?()
         }
     }

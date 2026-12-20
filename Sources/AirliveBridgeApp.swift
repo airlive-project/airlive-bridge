@@ -145,14 +145,6 @@ struct AirliveBridgeApp: App {
             // downloads + verifies + installs in place, no website or browser.
             CommandGroup(after: .appInfo) {
                 CheckForUpdatesView(updater: updaterController.updater)
-                // The ONLY reliable way to take the virtual camera off a Mac.  macOS is
-                // documented to remove a system extension when its app is deleted, and does
-                // not always do it (it regressed again in macOS 26); `systemextensionsctl
-                // uninstall` is refused outright while SIP is on, which is always.  Only the
-                // app that installed an extension may ask for its removal — so if this app
-                // does not offer it, "Airlive Bridge Virtual Camera" stays in every
-                // conferencing app's camera list for ever, with nothing left to feed it.
-                Button("Remove Virtual Camera…") { VirtualCameraRemoval.confirmAndRemove() }
             }
             // Our own Undo/Redo (⌘Z / ⇧⌘Z) — the model keeps a config-action history
             // (add/remove/reorder/rename of channels + outputs; never live switching).
@@ -192,6 +184,18 @@ struct AirliveBridgeApp: App {
                 Divider()
                 Button("Customize Shortcuts…") { SettingsPresenter.shared.open(at: .shortcuts) }
             }
+            #if DEBUG
+            // DEBUG builds only: force each Virtual Camera card line to check its look and button.
+            CommandMenu("Debug") {
+                Menu("Virtual Camera") {
+                    Button("Real State") { forceVirtualCamera(nil) }
+                    Divider()
+                    ForEach(VirtualCameraOutput.DebugNotice.allCases) { state in
+                        Button(state.rawValue) { forceVirtualCamera(state) }
+                    }
+                }
+            }
+            #endif
         }
 
         // Clean fullscreen multiview wall (second monitor) — opened from the
@@ -203,6 +207,13 @@ struct AirliveBridgeApp: App {
         }
         .defaultSize(width: 1280, height: 800)
     }
+
+    #if DEBUG
+    private func forceVirtualCamera(_ state: VirtualCameraOutput.DebugNotice?) {
+        VirtualCameraOutput.debugForced = state
+        model.objectWillChange.send()
+    }
+    #endif
 
     // MARK: - Undo / Redo (menu actions)
 

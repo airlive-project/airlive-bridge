@@ -112,34 +112,52 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
         case notSetUp                   // the card exists; nothing has been asked of macOS yet
         case installing                 // request submitted, nothing to say yet
         case awaitingApproval           // macOS is asking the operator
-        case needsInstall(String)       // it cannot be installed, and why
+        case needsInstall(String, OutputNotice.Tone)   // it cannot be installed (yet), and why
         case starting                   // approved; the device has not appeared YET (transient)
-        case cameraProcessMissing       // approved and staged, but macOS never launched it
+        case unreachable(VirtualCameraDiagnosis)   // the device never appeared, and macOS says why
         case ready                      // the device is published, the toggle is off
         case live                       // frames are going in
         case failed(String)             // a real transport failure
 
-        /// Only states the operator can DO something about are worth red text.
+        /// Only states the operator can DO something about are worth a line on the card.
         /// `starting` deliberately says nothing: it resolves by itself within a second,
         /// and calling it an error is what taught the operator to distrust this card.
-        var message: String? {
+        var notice: OutputNotice? {
             switch self {
-            case .needsInstall(let why): return why
-            case .failed(let why):       return why
-            case .awaitingApproval:
-                return "Approve “\(kVCamDeviceName)” in System Settings → General → Login Items & Extensions."
-            case .cameraProcessMissing:
-                // Cheapest remedy FIRST.  Measured 2026-08-30: the camera was published and
-                // being served to another app while this one could not enumerate it at all — a fresh
-                // process found it instantly with the identical lookup.  So the usual cause is
-                // not that macOS failed to launch the extension; it is that THIS process built
-                // its device list while the extension was being replaced and never refreshed.
-                // Reopening the app costs seconds; logging out costs the operator their session.
-                return "Quit and reopen Airlive Bridge - this copy can’t see the virtual camera. If it’s still missing, log out and back in."
+            case .needsInstall(let why, let tone):
+                // No ✕: the installer's verdict is re-applied while the camera is missing, so a
+                // dismissed line would only come straight back.
+                return OutputNotice(text: why, tone: tone, dismissable: false)
+            case .failed(let why):       return OutputNotice(text: why)
+            case .awaitingApproval, .unreachable(.awaitingApproval):
+                return OutputNotice(text: "Approve the virtual camera in System Settings.",
+                                    tone: .action, action: .openSystemSettings, dismissable: false)
+            case .unreachable(.disabledInSettings):
+                return OutputNotice(text: "The virtual camera is turned off in System Settings.",
+                                    tone: .action, action: .openSystemSettings, dismissable: false)
+            case .unreachable(.runningButHiddenHere):
+                // The one case relaunching is sure to fix - see VirtualCameraDiagnosis. Said plainly,
+                // without the why (operator, 2026-12-13: the explanation only slowed him down).
+                return OutputNotice(text: "The virtual camera is ready. Reopen Bridge to use it.",
+                                    tone: .action, action: .reopenBridge, dismissable: false)
+            case .unreachable(.removedUntilRestart):
+                return VirtualCameraOutput.removedNotice
+            case .unreachable(.notLaunched):
+                // The one cause macOS does not name. Restarting the Mac is the remedy the reference
+                // virtual camera gives for a camera missing from the device list (OBS mac-virtualcam,
+                // Error.SystemExtension.CameraUnavailable); nothing lighter is proven to work.
+                return OutputNotice(text: "macOS didn’t start the virtual camera. Restart the Mac.",
+                                    dismissable: false)
             case .notSetUp, .installing, .starting, .ready, .live: return nil
             }
         }
     }
+
+    /// After "Remove Virtual Camera". No restart asked for: turning the output on again reinstalls
+    /// and works at once (field, 2026-12-13, twice); the restart only clears the copies macOS keeps
+    /// listed until then, and is not needed for the camera to work again.
+    static let removedNotice = OutputNotice(text: "The virtual camera was removed.",
+                                            tone: .action, action: .turnOn("Install Again"))
 
     private let lock = NSLock()
     private var _stage: Stage = .notSetUp
@@ -153,25 +171,39 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
     /// changed from Settings on main.
     private var _resolution = VirtualCameraResolution.stored
 
-    /// macOS accepted a NEW extension but could not swap it in, because the old one is still
-    /// running — something has the camera open.  It finishes at the next restart, and until
-    /// then the camera on this Mac is the PREVIOUS version.
-    ///
-    /// Latched, and deliberately outside the stage machine: everything else here is re-derived
-    /// from the system, and that is exactly what buried this message.  The old extension is
-    /// alive, so its device is in the list and its sink opens perfectly — the card went `.live`
-    /// a moment after saying "restart", and the operator was left running the old camera with
-    /// nothing on screen to say so.  A pending swap is not a state of the camera; it is a fact
-    /// about this app session, and only relaunching after a restart can clear it.
-    private var pendingRestart = false
+    /// The operator removed the camera this session (Settings → Outputs). A fact about this app
+    /// session, not a state of the camera: macOS keeps listing the removed copy until the restart,
+    /// so nothing read from the system can tell. Shown while the output is off; switching it on
+    /// clears it - nothing is blocked (operator, 2026-12-13). Guarded by `lock`.
+    private var removedThisSession = false
 
     var isLive: Bool { lock.lock(); defer { lock.unlock() }; return _isLive }
-    var lastError: String? {
+    var notice: OutputNotice? {
+        #if DEBUG
+        if let forced = Self.debugForced { return forced.notice }
+        #endif
         lock.lock(); defer { lock.unlock() }
-        if pendingRestart {
-            return "Restart the Mac to finish updating the virtual camera - until then apps still get the previous version."
-        }
-        return _stage.message
+        if removedThisSession && !_isLive { return Self.removedNotice }
+        // The camera is missing and macOS is being asked why: say so, so a click that seems to do
+        // nothing is not mistaken for a dead card (operator, 2026-12-13). Never in a normal start:
+        // there the camera is listed at once and no check runs.
+        if _isLive, diagnosisPending, isStarting { return Self.checkingNotice }
+        return _stage.notice
+    }
+
+    private static let checkingNotice = OutputNotice(text: "Checking the virtual camera…",
+                                                     tone: .guidance, dismissable: false)
+    private static let notInApplications = Stage.needsInstall(
+        "Move Airlive Bridge to /Applications - macOS only loads a camera extension from there.", .action)
+    private static let afterRestart = Stage.needsInstall(
+        "Restart the Mac to finish installing the virtual camera.", .action)
+    var lastError: String? { notice?.text }
+
+    /// "Remove Virtual Camera" succeeded: switch the output off and say what comes next.
+    func noteRemoved() {
+        stop()
+        lock.lock(); removedThisSession = true; lock.unlock()
+        DispatchQueue.main.async { [weak self] in self?.onStateChanged?() }
     }
 
     /// Wired by BridgeModel.configureOutput, exactly like every other output's — without it
@@ -340,23 +372,117 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
     /// activation request still completes successfully. Verified in the system log, and lost
     /// three times out of five in one afternoon.
     ///
-    /// We cannot win that race — nor can any other app; the reference implementation ships
-    /// with the same caveat. What we can do is stop reporting success and going quiet. If the
-    /// device has not appeared shortly after activation completed, say so, and say the remedy:
-    /// logging out and back in restarts that service, which re-launches what is already
-    /// approved. A full restart is not required, and the operator spent a day believing it was.
+    /// That is one of several reasons the device may not appear, and each has its own remedy, so
+    /// the card does not guess: once the device is late, VirtualCameraDiagnosis asks macOS which
+    /// it is. Only "running but not listed here" says reopen the Bridge.
+    ///
+    /// Also called when the device LEAVES the list while the output is on (switched off in System
+    /// Settings, the extension crashed): without it the card fell back to the silent "starting".
     private func expectDeviceShortly() {
-        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+        lock.lock()
+        let already = diagnosisPending
+        diagnosisPending = true
+        lock.unlock()
+        guard !already else { return }
+        DispatchQueue.main.async { [weak self] in self?.onStateChanged?() }   // shows "Checking…"
+        lookForDevice(firstAskedAt: CACurrentMediaTime())
+    }
+
+    /// One look per `deviceLookInterval` until the device is back or macOS has said why not.
+    private func lookForDevice(firstAskedAt: CFTimeInterval) {
+        queue.asyncAfter(deadline: .now() + Self.deviceLookInterval) { [weak self] in
             guard let self else { return }
-            self.lock.lock(); let stillWaiting = self.isStarting; self.lock.unlock()
-            guard stillWaiting, !CMIOSinkConnection.deviceExists(uuid: kVCamDeviceUUID) else { return }
-            // Two causes look the same from here, and the card's remedy covers both, cheapest
-            // first: this app's device list never picked up the new camera (a fresh install: the
-            // extension launched, a relaunched Bridge sees it at once - field test 2026-10-20),
-            // or macOS never launched the extension (the replacement race above).
-            vcamOutLog.error("camera not visible to this app 3 s after activation - asking to quit and reopen the Bridge (if the camera's own log shows no \"device ready\", macOS never launched it)")
-            self.setStage(.cameraProcessMissing)
+            guard self.isStillWaitingForDevice else { self.endDiagnosis(); return }
+            VirtualCameraDiagnosis.run { answer in
+                self.queue.async {
+                    guard self.isStillWaitingForDevice else { self.endDiagnosis(); return }
+                    // No process and no answer from macOS after the whole grace: the cause is
+                    // unknown, which is exactly what "Restart the Mac" is for.
+                    let verdict = answer ?? .notLaunched
+                    // Not running YET is not the same as never launched: give the launch its time.
+                    if verdict == .notLaunched, CACurrentMediaTime() - firstAskedAt < Self.launchGrace {
+                        self.lookForDevice(firstAskedAt: firstAskedAt)
+                        return
+                    }
+                    vcamOutLog.error("camera not visible to this app - \(String(describing: verdict), privacy: .public)")
+                    self.endDiagnosis()
+                    self.setStage(.unreachable(verdict))
+                    self.keepDiagnosing()
+                }
+            }
         }
+    }
+
+    /// While the card says why the camera is missing, keep asking. The operator fixes most of these
+    /// in System Settings, and macOS tells this process nothing when they do: the camera turned back
+    /// on is not listed here, so no device-list event comes (field, 2026-12-13: the card kept saying
+    /// "turned off" with the camera running again). Only in this broken state, once per look
+    /// interval, and it stops the moment the output is off, the device is listed or the card moves on.
+    private func keepDiagnosing() {
+        lock.lock()
+        let already = recheckRunning
+        recheckRunning = true
+        lock.unlock()
+        guard !already else { return }
+        recheckLater(notLaunchedSince: nil)
+    }
+
+    /// `notLaunchedSince`: when the answer first became "not launched" while the card showed
+    /// something else. An extension just switched back on takes a moment to launch, and that
+    /// moment must not flash the red reset notice - the same grace as the first look.
+    private func recheckLater(notLaunchedSince: CFTimeInterval?) {
+        queue.asyncAfter(deadline: .now() + Self.deviceLookInterval) { [weak self] in
+            guard let self else { return }
+            guard self.isShowingUnreachable, !CMIOSinkConnection.deviceExists(uuid: kVCamDeviceUUID) else {
+                self.lock.lock(); self.recheckRunning = false; self.lock.unlock()
+                return
+            }
+            VirtualCameraDiagnosis.run { answer in
+                self.queue.async {
+                    self.lock.lock(); let shown = self.unreachableVerdict; self.lock.unlock()
+                    // No answer from macOS is not news: keep what the card says.
+                    guard let verdict = answer, let shown, self.isShowingUnreachable, verdict != shown else {
+                        self.recheckLater(notLaunchedSince: nil)
+                        return
+                    }
+                    if verdict == .notLaunched {
+                        let since = notLaunchedSince ?? CACurrentMediaTime()
+                        if CACurrentMediaTime() - since < Self.launchGrace {
+                            self.recheckLater(notLaunchedSince: since)
+                            return
+                        }
+                    }
+                    vcamOutLog.notice("camera still not visible - now \(String(describing: verdict), privacy: .public)")
+                    self.setStage(.unreachable(verdict))
+                    self.recheckLater(notLaunchedSince: nil)
+                }
+            }
+        }
+    }
+
+    /// On and showing a diagnosis. On `queue`.
+    private var isShowingUnreachable: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _isLive && unreachableVerdict != nil
+    }
+
+    private func endDiagnosis() { lock.lock(); diagnosisPending = false; lock.unlock() }
+
+    /// A look for the device is scheduled; a second caller joins it instead of starting another.
+    /// Guarded by `lock`.
+    private var diagnosisPending = false
+    /// The `keepDiagnosing` loop is running. Guarded by `lock`.
+    private var recheckRunning = false
+    /// How long after activation the device is first expected, and the step between later looks.
+    private static let deviceLookInterval: TimeInterval = 3
+    /// How long macOS may take to launch an approved camera before "not launched" is said: the
+    /// launch took ~2 s after activation in the 2026-12-13 log; a slow, busy Mac gets six times that.
+    private static let launchGrace: TimeInterval = 12
+
+    /// The output is on, waiting for the device, and the device is still not listed. On `queue`.
+    private var isStillWaitingForDevice: Bool {
+        lock.lock(); let starting = isStarting && _isLive; lock.unlock()
+        return starting && !CMIOSinkConnection.deviceExists(uuid: kVCamDeviceUUID)
     }
 
     private var isStarting: Bool {
@@ -364,10 +490,10 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
         return false
     }
 
-    /// MUST be read under `lock`.
-    private var isCameraProcessMissing: Bool {
-        if case .cameraProcessMissing = _stage { return true }
-        return false
+    /// The diagnosis the card is showing, if it is showing one. MUST be read under `lock`.
+    private var unreachableVerdict: VirtualCameraDiagnosis? {
+        if case .unreachable(let verdict) = _stage { return verdict }
+        return nil
     }
 
     // MARK: - The camera appearing is an EVENT
@@ -426,10 +552,18 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
         // erased that conclusion and left the output switched on, silent, and doing nothing.
         // The operator got no message at all, which is the one outcome this card exists to
         // prevent.  It clears itself the moment the device really is there (below).
-        let stuck = !present && isCameraProcessMissing
+        // A diagnosis describes an output that is ON: switched off, it is dropped, so switching on
+        // again asks afresh instead of freezing on a cause the operator may have fixed meanwhile.
+        let stuck = (present || !live) ? nil : unreachableVerdict
         let verdict = installVerdict
         lock.unlock()
-        if !present { setStage(stuck ? .cameraProcessMissing : (verdict ?? fallback)); return }
+        if !present {
+            setStage(stuck.map(Stage.unreachable) ?? verdict ?? fallback)
+            // On, and nothing on the card says why the camera is missing: find out. Already
+            // showing a cause: keep it current (both calls join a check that is running).
+            if live, verdict == nil { stuck == nil ? expectDeviceShortly() : keepDiagnosing() }
+            return
+        }
         if live, open { setStage(.live); return }
         // The camera is there. If the operator has this output switched on but we never
         // managed to open the sink — the usual case right after an approval — open it now.
@@ -439,7 +573,7 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
     // MARK: - Lifecycle (the toggle owns the SINK, nothing else)
 
     func start() {
-        lock.lock(); _isLive = true; lock.unlock()
+        lock.lock(); _isLive = true; removedThisSession = false; lock.unlock()
         startPacing()
         // ASK MACOS HERE, on the first switch-on, and never merely because the card exists.
         //
@@ -455,9 +589,9 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
             switch result {
             case .installed:         verdict = nil
             case .needsApproval:     verdict = .awaitingApproval
-            case .notInApplications: verdict = .needsInstall("Move Airlive Bridge to /Applications - macOS only loads a camera extension from there.")
-            case .afterRestart:      verdict = .needsInstall("Restart the Mac to finish installing the virtual camera.")
-            case .failed(let why):   verdict = .needsInstall(why)
+            case .notInApplications: verdict = Self.notInApplications
+            case .afterRestart:      verdict = Self.afterRestart
+            case .failed(let why):   verdict = .needsInstall(why, .problem)
             }
             self.lock.lock(); self.installVerdict = verdict; self.lock.unlock()
             if let verdict {
@@ -529,10 +663,10 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
                 let present = CMIOSinkConnection.deviceExists(uuid: kVCamDeviceUUID)
                 vcamOutLog.notice("sink NOT opened — \(reason, privacy: .public) (device present: \(present))")
                 self.lock.lock()
-                let stuck = self.isCameraProcessMissing
+                let stuck = self.unreachableVerdict
                 let verdict = self.installVerdict
                 self.lock.unlock()
-                self.setStage(present ? .failed(reason) : (stuck ? .cameraProcessMissing : (verdict ?? .starting)))
+                self.setStage(present ? .failed(reason) : (stuck.map(Stage.unreachable) ?? verdict ?? .starting))
                 return
             }
             self.lock.lock()
@@ -546,7 +680,10 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
         }
     }
 
-    func clearError() { refreshFromDeviceList(fallback: .starting) }
+    func clearError() {
+        lock.lock(); removedThisSession = false; lock.unlock()
+        refreshFromDeviceList(fallback: .starting)
+    }
 
     /// Send frames at `resolution` from the next frame on. The converter is rebuilt for the new
     /// size; in-flight conversion holds the same lock, so no frame is cut in half.
@@ -803,3 +940,46 @@ final class VirtualCameraOutput: NSObject, VideoOutput {
         if !already { setStage(.failed(message)) }
     }
 }
+
+#if DEBUG
+// MARK: - Debug: every line the card can show
+
+/// DEBUG builds only (Debug ▸ Virtual Camera): forces each line the card can show, with its real
+/// button, so every branch can be seen and clicked without making macOS fail that way. Most of
+/// them cannot be produced on demand - "macOS didn't start the virtual camera" never happened on
+/// the operator's own Mac. The lines come from `Stage.notice` itself, so this can never drift
+/// from what a release build shows. Applies to every Virtual Camera card while set.
+extension VirtualCameraOutput {
+    enum DebugNotice: String, CaseIterable, Identifiable {
+        case checking = "Checking"
+        case approve = "Awaiting Approval"
+        case disabledInSettings = "Turned Off in System Settings"
+        case reopenBridge = "Ready, Reopen Bridge"
+        case removed = "Removed"
+        case notLaunched = "macOS Didn't Start It"
+        case afterRestart = "Restart to Finish Installing"
+        case notInApplications = "Not in /Applications"
+        case transportFailure = "Transport Failure"
+
+        var id: String { rawValue }
+
+        fileprivate var notice: OutputNotice? {
+            switch self {
+            case .checking:           return VirtualCameraOutput.checkingNotice
+            case .approve:            return Stage.awaitingApproval.notice
+            case .disabledInSettings: return Stage.unreachable(.disabledInSettings).notice
+            case .reopenBridge:       return Stage.unreachable(.runningButHiddenHere).notice
+            case .removed:            return VirtualCameraOutput.removedNotice
+            case .notLaunched:        return Stage.unreachable(.notLaunched).notice
+            case .afterRestart:       return VirtualCameraOutput.afterRestart.notice
+            case .notInApplications:  return VirtualCameraOutput.notInApplications.notice
+            // Any text works here: a transport failure shows whatever the connection reported.
+            case .transportFailure:   return Stage.failed("DEBUG: the camera connection closed.").notice
+            }
+        }
+    }
+
+    /// Main thread only: set from the menu, read by the card's render.
+    static var debugForced: DebugNotice?
+}
+#endif

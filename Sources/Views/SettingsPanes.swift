@@ -5,46 +5,51 @@
 import SwiftUI
 import Sparkle
 
-// MARK: - General
+// MARK: - Version and updates (the foot of the sidebar)
 
-struct GeneralPane: View {
-    let updater: SPUUpdater
+/// The app, its version and the update check - visible from every section. The check runs in
+/// Sparkle's own window over Settings, which stays open (SettingsPresenter.checkForUpdates).
+struct AboutFooter: View {
+    /// Off while Sparkle is busy (e.g. its daily check), so a click is never silently ignored.
     @StateObject private var updates: CheckForUpdatesViewModel
 
     init(updater: SPUUpdater) {
-        self.updater = updater
         _updates = StateObject(wrappedValue: CheckForUpdatesViewModel(updater: updater))
     }
+
+    private static let iconSize: CGFloat = 32
 
     private var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            PaneHeader(title: "General")
-            // Label left, value or control right, one fact per row - no explanations (operator,
-            // 2026-10-07).
-            SettingsGroup(title: "Airlive Bridge") {
-                SettingsRow(title: "Version") {
-                    Text(version)
-                        .font(.system(size: 13).monospacedDigit())
+        VStack(alignment: .leading, spacing: Spacing.sm) {
+            HStack(spacing: Spacing.sm) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: Self.iconSize, height: Self.iconSize)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Airlive Bridge")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Theme.textPrimary)
+                    Text("Version \(version)")
+                        .font(.system(size: 11).monospacedDigit())
                         .foregroundColor(Theme.textSecondary)
                 }
-                SettingsDivider()
-                SettingsRow(title: "Updates") {
-                    RowButton(title: "Check for Updates…") { checkForUpdates() }
-                        .disabled(!updates.canCheckForUpdates)
-                }
             }
+            Button { SettingsPresenter.shared.checkForUpdates() } label: {
+                Text("Check for Updates")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Theme.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: ControlMetrics.pillHeight)
+                    .contentShape(Rectangle())
+            }
+            .bridgeButton()
+            .disabled(!updates.canCheckForUpdates)
         }
-    }
-
-    /// Settings first, then the check: while this window is modal, the updater's own window would
-    /// open but take no clicks until Settings closed (review, 2026-10-07). Leaving asks about
-    /// unapplied changes first.
-    private func checkForUpdates() {
-        SettingsPresenter.shared.leave { updater.checkForUpdates() }
+        .padding(.horizontal, Spacing.xs)
     }
 }
 
@@ -63,7 +68,6 @@ struct CamerasPane: View {
             PaneHeader(title: "Cameras")
             SettingsGroup(title: "Latency buffer") {
                 latencyHeader
-                SettingsDivider()
                 latencyChips
                 SettingsDivider()
                 cameraToBridge
@@ -86,8 +90,7 @@ struct CamerasPane: View {
     /// Kept here, not on the rail (operator, 2026-11-28): the figure people act on is the one on the
     /// output card; this is for checking and support.
     private var cameraToBridge: some View {
-        SettingsRow(title: "Camera to Bridge",
-                    note: "From the camera sensor to Bridge output. Measured for cameras running Airlive Camera.") {
+        SettingsRow(title: "Camera to Bridge latency") {
             Text(model.cameraLatencyMs.map { "\($0) ms" } ?? "- ms")
                 .font(.system(size: 12, weight: .medium).monospacedDigit())
                 .foregroundColor(model.cameraLatencyMs == nil ? Theme.textFaint : Theme.textPrimary)
@@ -272,6 +275,15 @@ struct OutputsPane: View {
                                 .font(.system(size: 13).monospacedDigit())
                                 .foregroundColor(Theme.textSecondary)
                         }
+                    }
+                }
+            }
+            // Acts at once, not through Apply: it asks macOS, and asks the operator first.
+            SettingsGroup(title: "Virtual camera") {
+                SettingsRow(title: "Remove Virtual Camera",
+                            subtitle: "Takes “\(kVCamDeviceName)” off this Mac. Turn the output on again to reinstall it.") {
+                    RowButton(title: "Remove…", destructive: true) {
+                        VirtualCameraRemoval.confirmAndRemove(model: model)
                     }
                 }
             }

@@ -223,14 +223,18 @@ final class NDIOutput: VideoOutput {
     var addedLatencyMs: Int? { 0 }
 
     /// Card-visible failure (see VideoOutput.lastError).  Main-confined.
-    private(set) var lastError: String?
+    private(set) var notice: OutputNotice?
+    var lastError: String? { notice?.text }
     /// Fires on MAIN when `lastError` changes — the model nudges objectWillChange
     /// so the card re-renders (VideoOutput isn't observable).
     var onStateChanged: (() -> Void)?
-    private func reportError(_ message: String?) {
+    /// `tone` follows the one card rule (OutputNotice.Tone): .action when the line names the step
+    /// that makes the output work, .problem when it simply failed.
+    private func reportError(_ message: String?, tone: OutputNotice.Tone = .problem) {
+        let notice = message.map { OutputNotice(text: $0, tone: tone) }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.lastError != message else { return }
-            self.lastError = message
+            guard let self, self.notice != notice else { return }
+            self.notice = notice
             self.onStateChanged?()
         }
     }
@@ -467,7 +471,7 @@ final class NDIOutput: VideoOutput {
         let rt = NDIRuntime.shared
         guard rt.loadIfNeeded() else {   // RETRIES the dlopen — picks up a runtime installed since launch
             print("[NDIOutput] start('\(label)') skipped — NDI runtime not installed.")
-            reportError("NDI runtime isn\u{2019}t installed - get it from ndi.video")
+            reportError("NDI runtime isn\u{2019}t installed - get it from ndi.video", tone: .action)
             _isLive = false
             return
         }

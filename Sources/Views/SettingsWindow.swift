@@ -18,15 +18,16 @@
 import SwiftUI
 import Sparkle
 
-/// The sections, in sidebar order.
+/// The sections, in sidebar order. No "General": its only content was the version and the update
+/// check, which now sit at the foot of the sidebar (operator, 2026-12-13) - it returns with the first
+/// real Bridge-wide setting.
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, cameras, multiview, outputs, autoCut, integrations, shortcuts
+    case cameras, multiview, outputs, autoCut, integrations, shortcuts
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .general:      return "General"
         case .cameras:      return "Cameras"
         case .multiview:    return "Multiview"
         case .outputs:      return "Outputs"
@@ -38,7 +39,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        case .general:      return "gearshape"
         case .cameras:      return "video"
         case .multiview:    return "rectangle.split.2x2"
         case .outputs:      return "dot.radiowaves.left.and.right"
@@ -54,12 +54,12 @@ struct SettingsWindow: View {
     @ObservedObject var shortcuts: ShortcutCenter
     @ObservedObject var control: ControlServer
     let updater: SPUUpdater
-    /// Owned by SettingsPresenter, so the close button and Check for Updates can ask about it.
+    /// Owned by SettingsPresenter, so every way out of the window can ask about it.
     @ObservedObject var draft: SettingsDraft
 
     /// Remembered, so the window reopens where the operator left it.
     static let sectionKey = "settings.section"
-    @AppStorage(SettingsWindow.sectionKey) private var section: SettingsSection = .general
+    @AppStorage(SettingsWindow.sectionKey) private var section: SettingsSection = .cameras
 
     /// Fixed size: room for the widest pane (the Auto Cut timers) and the Shortcuts cards.
     private static let size = CGSize(width: 720, height: 520)
@@ -130,6 +130,7 @@ struct SettingsWindow: View {
                            flagged: item == .autoCut && draft.autoCut?.isValid == false) { section = item }
             }
             Spacer(minLength: 0)
+            AboutFooter(updater: updater)
         }
         .padding(Spacing.sm)
         .frame(width: Self.sidebarWidth)
@@ -141,7 +142,6 @@ struct SettingsWindow: View {
 
     @ViewBuilder private var pane: some View {
         switch section {
-        case .general:      GeneralPane(updater: updater)
         case .cameras:      CamerasPane(model: model)
         case .multiview:    MultiviewPane(draft: draft)
         case .outputs:      OutputsPane(model: model, recorder: model.programRecorder, draft: draft)

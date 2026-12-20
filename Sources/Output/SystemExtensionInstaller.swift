@@ -24,7 +24,7 @@ final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate
     /// ONE installer, and at most one activation request, per app session — the same
     /// placement OBS uses (its output handler's constructor). Every request that finds a
     /// different staged build triggers a replacement, and a replacement is what can leave the
-    /// machine without a camera (see VirtualCameraOutput.Stage.cameraProcessMissing). Asking
+    /// machine without a camera (see VirtualCameraDiagnosis). Asking
     /// repeatedly — a profile opened, a card removed and undone — was rolling those dice again
     /// for nothing.
     static let shared = SystemExtensionInstaller()
@@ -92,7 +92,12 @@ final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate
     /// a single shared slot sent one request's answer to the other's caller. Main thread only, like
     /// every delegate callback (requests are submitted with `queue: .main`).
     private var handlers: [ObjectIdentifier: (Outcome) -> Void] = [:]
-    private let bundleID = "studio.airlive.bridge.AirliveBridge.vcam"
+    /// Which open requests are removals: a failure is worded for what was asked. A removal refused
+    /// with "extension not found" used to read "macOS wouldn't load the virtual camera" - an
+    /// install sentence the operator could do nothing with (field, 2026-12-13).
+    private var removals: Set<ObjectIdentifier> = []
+    /// The camera extension's bundle id - also the name of its executable, and so of its process.
+    static let extensionID = "studio.airlive.bridge.AirliveBridge.vcam"
 
     /// Submit the activation request.  Safe to call on every start: macOS treats a
     /// repeat request for an already-active extension as a no-op.
@@ -107,7 +112,7 @@ final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate
 
         installLog.notice("asking macOS to activate the camera extension")
         let request = OSSystemExtensionRequest.activationRequest(
-            forExtensionWithIdentifier: bundleID, queue: .main)
+            forExtensionWithIdentifier: Self.extensionID, queue: .main)
         request.delegate = self
         handlers[ObjectIdentifier(request)] = completion
         OSSystemExtensionManager.shared.submitRequest(request)
@@ -117,7 +122,7 @@ final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate
     private func answer(_ request: OSSystemExtensionRequest, _ outcome: Outcome, final: Bool) {
         let key = ObjectIdentifier(request)
         let handler = handlers[key]
-        if final { handlers[key] = nil }
+        if final { handlers[key] = nil; removals.remove(key) }
         handler?(outcome)
     }
 
@@ -135,9 +140,10 @@ final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate
         settled = nil
         installLog.notice("asking macOS to remove the camera extension")
         let request = OSSystemExtensionRequest.deactivationRequest(
-            forExtensionWithIdentifier: bundleID, queue: .main)
+            forExtensionWithIdentifier: Self.extensionID, queue: .main)
         request.delegate = self
         handlers[ObjectIdentifier(request)] = completion
+        removals.insert(ObjectIdentifier(request))
         OSSystemExtensionManager.shared.submitRequest(request)
     }
 
@@ -187,6 +193,10 @@ final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate
             answer(request, .failed("Couldn't install the virtual camera: \(ns.localizedDescription) [\(ns.domain) \(ns.code)]"), final: true)
             return
         }
+        if removals.contains(ObjectIdentifier(request)) {
+            answer(request, .failed(removalFailure(ns)), final: true)
+            return
+        }
         let message: String
         switch OSSystemExtensionError.Code(rawValue: ns.code) {
         case .authorizationRequired:
@@ -205,5 +215,20 @@ final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate
             message = "Couldn't install the virtual camera: \(ns.localizedDescription)"
         }
         answer(request, .failed(message), final: true)
+    }
+
+    /// A refused removal, in removal words. The code stays in the sentence: these are rare, and the
+    /// number is what tells one cause from another in a report.
+    private func removalFailure(_ ns: NSError) -> String {
+        switch OSSystemExtensionError.Code(rawValue: ns.code) {
+        case .extensionNotFound:
+            return "macOS couldn't find the installed virtual camera to remove (error \(ns.code))."
+        case .authorizationRequired:
+            return "Removing the virtual camera needs an administrator's approval (error \(ns.code))."
+        case .requestCanceled:
+            return "The removal was cancelled (error \(ns.code))."
+        default:
+            return "macOS refused to remove the virtual camera (error \(ns.code))."
+        }
     }
 }

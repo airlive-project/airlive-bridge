@@ -121,6 +121,10 @@ protocol VideoOutput: AnyObject {
     /// card renders it in red, so a failed toggle never collapses into the same
     /// silent "off" look as a never-clicked one.
     var lastError: String? { get }
+    /// What the card shows under its controls: the line, its tone (red / yellow / grey) and at most
+    /// one action (OutputNotice). Defaults to `lastError` in red.
+    /// A requirement for the same reason as `addedLatencyMs`.
+    var notice: OutputNotice? { get }
 
     /// Bring the transport up (open socket / create NDI sender / start encoder).
     func start()
@@ -169,4 +173,32 @@ extension VideoOutput {
     func clearError() {}
     var config: String { get { "" } set {} }
     var lastError: String? { nil }
+    var notice: OutputNotice? { lastError.map { OutputNotice(text: $0) } }
+}
+
+/// The line under an output card's controls, and the one thing it offers to do about it.
+struct OutputNotice: Equatable {
+    /// ONE rule for every card (operator, 2026-12-13: some needed steps were red, some grey):
+    ///   - problem (red): it failed and the cause is not a step the operator simply takes;
+    ///   - action (yellow): it works once the operator does the one thing the line says;
+    ///   - guidance (grey): nothing to do - something is in progress or for information only.
+    enum Tone { case problem, action, guidance }
+    /// The single control the notice carries, if any.
+    enum Action: Equatable {
+        /// Relaunch the Bridge: the only remedy when a camera this process cannot list is running.
+        case reopenBridge
+        /// System Settings → General → Login Items & Extensions, where camera extensions are
+        /// approved and switched on.
+        case openSystemSettings
+        /// Switch the output on - for a notice whose remedy is exactly that (reinstalling after a
+        /// removal): a direct button beats telling the operator where the switch is.
+        case turnOn(String)
+    }
+
+    let text: String
+    var tone: Tone = .problem
+    var action: Action? = nil
+    /// Whether the ✕ is offered. A notice that reports the state of the machine leaves on its own
+    /// when the state changes; a ✕ that hid it for a moment would only invite a second look.
+    var dismissable = true
 }

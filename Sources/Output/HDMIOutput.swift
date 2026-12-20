@@ -38,7 +38,8 @@ final class HDMIOutput: VideoOutput {
     var isLive: Bool { lock.lock(); defer { lock.unlock() }; return _isLive }
 
     /// Card-visible failure (see VideoOutput.lastError).  Main-confined.
-    private(set) var lastError: String?
+    private(set) var notice: OutputNotice?
+    var lastError: String? { notice?.text }
     /// Fires on MAIN when `lastError` changes — the model nudges objectWillChange so
     /// the card re-renders (VideoOutput isn't observable).
     var onStateChanged: (() -> Void)?
@@ -72,7 +73,7 @@ final class HDMIOutput: VideoOutput {
             guard let screen = Self.resolveScreen(self.config) else {
                 // No display to project on — do NOT silently cover the operator's own
                 // screen (that buries the UI).  Report it; stay off.
-                self.reportError("Connect a second display, then toggle HDMI Out again")
+                self.reportError("Connect a second display, then toggle HDMI Out again", tone: .action)
                 return
             }
             let window = ProjectorWindow(screen: screen)
@@ -158,10 +159,13 @@ final class HDMIOutput: VideoOutput {
         return screens.first(where: { $0 != NSScreen.main })
     }
 
-    private func reportError(_ message: String?) {
+    /// `tone` follows the one card rule (OutputNotice.Tone): .action when the line names the step
+    /// that makes the output work, .problem when it simply failed.
+    private func reportError(_ message: String?, tone: OutputNotice.Tone = .problem) {
+        let notice = message.map { OutputNotice(text: $0, tone: tone) }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.lastError != message else { return }
-            self.lastError = message
+            guard let self, self.notice != notice else { return }
+            self.notice = notice
             self.onStateChanged?()
         }
     }

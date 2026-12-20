@@ -103,6 +103,10 @@ final class UpdateGate: NSObject, SPUUpdaterDelegate {
         } else {
             NSLog("[Updater] ⚠️ ON-AIR GATE MISSING: \(missing.joined(separator: ", ")) — an update could interrupt a broadcast")
         }
+        // Not a gate, same trap: misspelled, Settings would never take clicks again after a check.
+        if !responds(to: NSSelectorFromString("updater:didFinishUpdateCycleForUpdateCheck:error:")) {
+            NSLog("[Updater] ⚠️ update-cycle report MISSING — Settings would stay paused after a check")
+        }
     }
 
     /// On air = a camera is connected, OR an output is carrying the program.  Both matter: a
@@ -144,6 +148,13 @@ final class UpdateGate: NSObject, SPUUpdaterDelegate {
         guard onAir else { return }
         recheckWhenAirClears(updater)
         throw refusal
+    }
+
+    // Not a gate: a check started from Settings paused its modal session so Sparkle's window could
+    // take clicks; every finished check hands the session back (SettingsPresenter).
+    @objc(updater:didFinishUpdateCycleForUpdateCheck:error:)
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        SettingsPresenter.shared.resumeAfterUpdater()
     }
 
     // 3 — last line: an update already accepted does not get to quit us mid-broadcast.

@@ -349,7 +349,7 @@ private struct OutputCard: View {
                         displayPicker
                     }
                     // "Connect a second display…" / "display disconnected" in red on the card.
-                    if let error = output.lastError { errorRow(error) }
+                    if let notice = output.notice { noticeRow(notice) }
                 } else {
                     topRow(live: live)
                     bottomRow
@@ -357,7 +357,7 @@ private struct OutputCard: View {
                     // Transport failure, in red ON THE CARD — a failed toggle must
                     // never look identical to a never-clicked one (the reason used
                     // to live only in Console).  Cleared by the next success.
-                    if let error = output.lastError { errorRow(error) }
+                    if let notice = output.notice { noticeRow(notice) }
                 }
                 // Only while the output is on (operator, 2026-11-28): an off output has no latency to
                 // act on, and a kept figure from an earlier run invited people to trust a stale number.
@@ -540,26 +540,75 @@ private struct OutputCard: View {
         return "Display \(index + 1) (\(w)×\(h))"
     }
 
-    /// A card-visible transport error with a ✕ to dismiss it — so a message doesn't hang forever (e.g.
-    /// HDMI "connect a second display").  A NEW failure re-sets `lastError`, so dismissing hides the
-    /// current line without silencing future ones.
-    private func errorRow(_ error: String) -> some View {
-        HStack(alignment: .top, spacing: Spacing.xs) {
-            Text(error)
-                .font(.system(size: 10))
-                .foregroundColor(Theme.accentRed)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button { output.clearError(); refresh += 1 } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(Theme.textSecondary)
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
+    /// The line under the card: what is wrong or what to do, with a ✕ to dismiss it where that
+    /// means something (e.g. HDMI "connect a second display"). A NEW failure re-sets it, so
+    /// dismissing hides the current line without silencing future ones. A notice with a button
+    /// reads like a heading for it: the text first, the button under it at the card's full width
+    /// (operator, 2026-12-13 - a button above the text was missed, the eye goes to the text first).
+    @ViewBuilder
+    private func noticeRow(_ notice: OutputNotice) -> some View {
+        let text = Text(notice.text)
+            .font(.system(size: 10))
+            .foregroundColor(Self.color(of: notice.tone))
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        switch notice.action {
+        case .reopenBridge:
+            textThenButton(text, notice) { noticeButton("Reopen Bridge") { AppRelaunch.relaunch() } }
+        case .openSystemSettings:
+            textThenButton(text, notice) {
+                noticeButton("Open System Settings") { NSWorkspace.shared.open(SystemSettingsLink.extensions) }
             }
-            .buttonStyle(.plain)
-            .help("Dismiss")
+        case .turnOn(let title):
+            textThenButton(text, notice) { noticeButton(title) { toggle() } }
+        case nil:
+            HStack(alignment: .top, spacing: Spacing.xs) {
+                text
+                if notice.dismissable { dismissButton }
+            }
         }
+    }
+
+    private func textThenButton<B: View>(_ text: some View, _ notice: OutputNotice,
+                                         @ViewBuilder button: () -> B) -> some View {
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            HStack(alignment: .top, spacing: Spacing.xs) {
+                text
+                if notice.dismissable { dismissButton }
+            }
+            button()
+        }
+    }
+
+    private static func color(of tone: OutputNotice.Tone) -> Color {
+        switch tone {
+        case .problem:  return Theme.accentRed
+        case .action:   return Theme.accentYellow
+        case .guidance: return Theme.textSecondary
+        }
+    }
+
+    private var dismissButton: some View {
+        Button { output.clearError(); refresh += 1 } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(Theme.textSecondary)
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Dismiss")
+    }
+
+    /// The card's own control height (the On/Off chip's), across the card's full width.
+    private func noticeButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .frame(height: ControlMetrics.pillHeight)
+        }
+        .bridgeButton(corner: Radius.control)
     }
 
     /// ▲/▼ reorder-by-one, boxed in a chip the exact size of the On/Off chip, so the
